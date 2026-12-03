@@ -152,6 +152,7 @@ class RenderPolicy(BaseModel):
     """Per-shot rendering controls, precision, and QC threshold."""
 
     stage: RenderStage = RenderStage.ANIMATIC
+    video_backend: str = Field(default="wan22")
     model_override: Optional[str] = None
     lora_ids: List[str] = Field(default_factory=list)
     seed: int = Field(default=42, ge=0)

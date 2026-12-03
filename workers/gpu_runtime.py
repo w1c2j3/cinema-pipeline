@@ -6,9 +6,11 @@ import inspect
 import multiprocessing as mp
 import time
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from models.rwkv_video.config import KernelBackend
 from qc_and_post.qc import QCReport, evaluate_shot_qc
 from schemas.storyboard import RenderStage, Shot, ShotType, Storyboard
 from workers.ipc_client import EngineIpcClient, read_shm_bytes
@@ -19,9 +21,15 @@ from workers.model_loader import (
     load_sdxl_pipeline,
     load_wan22_i2v_pipeline,
 )
-from workers.pb_wire import PrecisionKind
+from workers.pb_wire import BackendKind, PrecisionKind
 from workers.router import route_shot
 from workers.scheduler import RenderJobResult, StageRunSummary
+from workers.video_backends.base import (
+    VideoBackendConfig,
+    VideoBackendKind,
+    VideoGenRequest,
+    create_video_backend,
+)
 
 
 def _save_ppm_p6(rgb_img, ppm_path: Path) -> None:
@@ -181,6 +189,11 @@ def _render_worker_process(
     scene_plate_paths: Dict[str, str],
     char_plate_paths: Dict[str, str],
     init_from_config: bool,
+    video_backend_str: str,
+    rwkv_checkpoint: Optional[str],
+    rwkv_kernel_str: str,
+    compile_video: bool,
+    keep_image_model_resident: bool,
     out_queue: mp.Queue,
 ) -> None:
     try:
@@ -200,6 +213,11 @@ def _render_worker_process(
             scene_plate_paths,
             char_plate_paths,
             init_from_config,
+            video_backend_str,
+            rwkv_checkpoint,
+            rwkv_kernel_str,
+            compile_video,
+            keep_image_model_resident,
             out_queue,
         )
     except Exception:
@@ -875,16 +893,23 @@ def _render_worker_impl(
     scene_plate_paths: Dict[str, str],
     char_plate_paths: Dict[str, str],
     init_from_config: bool,
+    video_backend_str: str,
+    rwkv_checkpoint: Optional[str],
+    rwkv_kernel_str: str,
+    compile_video: bool,
+    keep_image_model_resident: bool,
     out_queue: mp.Queue,
 ) -> None:
     import torch
     from PIL import Image
 
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.enable_flash_sdp(True)
-    torch.backends.cuda.enable_cudnn_sdp(True)
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    if not is_rocm:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.enable_flash_sdp(True)
+        torch.backends.cuda.enable_cudnn_sdp(True)
     torch.set_float32_matmul_precision("high")
     torch.cuda.set_device(gpu_id)
     device = torch.device(f"cuda:{gpu_id}")
@@ -895,8 +920,10 @@ def _render_worker_impl(
     stage_dir = Path(stage_dir_str)
     stage_dir.mkdir(parents=True, exist_ok=True)
     img_kind = detect_image_pipeline_kind(image_model_id)
+    video_backend_kind = VideoBackendKind(video_backend_str)
     wan_fps = detect_wan_native_fps(video_model_id)
     wan_cfg = 3.5 if wan_fps == 16 else 5.0
+    use_ipc = bool(socket_path and Path(socket_path).exists())
 
     t_load0 = time.perf_counter()
     loaded_loras: set[str] = set()
@@ -920,12 +947,18 @@ def _render_worker_impl(
     load_sec = time.perf_counter() - t_load0
 
     shot_results: List[Dict[str, Any]] = []
-    pending_wan: List[Dict[str, Any]] = []
+    pending_video: List[Dict[str, Any]] = []
     total_video_frames = 0
+    video_backend_info: Dict[str, Any] = {}
     t_work0 = time.perf_counter()
 
-    with EngineIpcClient(socket_path) as ipc:
-        cluster_backend = ipc.get_cluster_info().backend
+    ipc_ctx = EngineIpcClient(socket_path) if use_ipc else nullcontext(None)
+    with ipc_ctx as ipc:
+        cluster_backend = (
+            ipc.get_cluster_info().backend
+            if ipc is not None
+            else (BackendKind.ROCM if is_rocm else BackendKind.CUDA)
+        )
         for sdict in shot_dicts:
             shot = Shot.model_validate(sdict)
             route = route_shot(
@@ -933,14 +966,15 @@ def _render_worker_impl(
                 project_meta=sb.project_meta,
                 stage=stage,
                 backend_kind=cluster_backend,
-                bf16_locked=False,
+                bf16_locked=is_rocm,
             )
-            ipc.load_model(
-                logical_device_id=gpu_id,
-                model_id=route.model_id,
-                lora_ids=route.lora_ids,
-                precision=PrecisionKind.BF16,
-            )
+            if ipc is not None:
+                ipc.load_model(
+                    logical_device_id=gpu_id,
+                    model_id=route.model_id,
+                    lora_ids=route.lora_ids,
+                    precision=PrecisionKind.BF16,
+                )
 
             if loaded_loras:
                 active_loras = [lid for lid in shot.render_policy.lora_ids if lid in loaded_loras]
@@ -1057,35 +1091,45 @@ def _render_worker_impl(
                     ).images[0]
                     kf_img = _soft_rolloff_keyframe(kf_img)
 
-                pre_ppm = stage_dir / f"{shot.shot_id}_gpu_keyframe.ppm"
-                _save_ppm_p6(kf_img, pre_ppm)
+                keyframe_png = stage_dir / f"{shot.shot_id}_keyframe.png"
+                if ipc is not None:
+                    pre_ppm = stage_dir / f"{shot.shot_id}_gpu_keyframe.ppm"
+                    _save_ppm_p6(kf_img, pre_ppm)
 
-                ipc_resp = ipc.render_shot(
-                    logical_device_id=gpu_id,
-                    shot_id=shot.shot_id,
-                    shot_type=shot.shot_type.value,
-                    stage=stage.value,
-                    model_id=route.model_id,
-                    lora_ids=route.lora_ids,
-                    prompt=shot.prompt,
-                    negative_prompt=shot.negative_prompt,
-                    width=kf_w,
-                    height=kf_h,
-                    frame_count=shot.frame_count,
-                    fps=sb.project_meta.fps,
-                    seed=seed,
-                    steps=route.steps,
-                    cfg_scale=route.cfg_scale,
-                    precision=PrecisionKind.BF16,
-                    output_dir=str(stage_dir),
-                )
+                    ipc_resp = ipc.render_shot(
+                        logical_device_id=gpu_id,
+                        shot_id=shot.shot_id,
+                        shot_type=shot.shot_type.value,
+                        stage=stage.value,
+                        model_id=route.model_id,
+                        lora_ids=route.lora_ids,
+                        prompt=shot.prompt,
+                        negative_prompt=shot.negative_prompt,
+                        width=kf_w,
+                        height=kf_h,
+                        frame_count=shot.frame_count,
+                        fps=sb.project_meta.fps,
+                        seed=seed,
+                        steps=route.steps,
+                        cfg_scale=route.cfg_scale,
+                        precision=PrecisionKind.BF16,
+                        output_dir=str(stage_dir),
+                    )
 
-                rgb_bytes = b""
-                shm_w, shm_h = kf_w, kf_h
-                if ipc_resp.keyframe_shm and ipc_resp.keyframe_shm.byte_length > 0:
-                    rgb_bytes = read_shm_bytes(ipc_resp.keyframe_shm)
-                    shm_w = ipc_resp.keyframe_shm.width
-                    shm_h = ipc_resp.keyframe_shm.height
+                    rgb_bytes = b""
+                    shm_w, shm_h = kf_w, kf_h
+                    if ipc_resp.keyframe_shm and ipc_resp.keyframe_shm.byte_length > 0:
+                        rgb_bytes = read_shm_bytes(ipc_resp.keyframe_shm)
+                        shm_w = ipc_resp.keyframe_shm.width
+                        shm_h = ipc_resp.keyframe_shm.height
+                    artifact_out_path = ipc_resp.output_artifact_path
+                else:
+                    # Direct Python-native resident path: zero PPM disk roundtrip & zero C++ IPC overhead
+                    kf_rgb = kf_img.convert("RGB")
+                    kf_rgb.save(keyframe_png)
+                    rgb_bytes = kf_rgb.tobytes()
+                    shm_w, shm_h = kf_rgb.size
+                    artifact_out_path = str(keyframe_png)
 
                 qc_rep = evaluate_shot_qc(
                     shot=shot,
@@ -1096,22 +1140,25 @@ def _render_worker_impl(
                     attempt=attempt,
                 )
 
-                keyframe_png = stage_dir / f"{shot.shot_id}_keyframe.png"
-                if qc_rep.passed and Path(ipc_resp.output_artifact_path).exists():
-                    Image.open(ipc_resp.output_artifact_path).convert("RGB").save(keyframe_png)
+                if ipc is not None and qc_rep.passed and Path(artifact_out_path).exists():
+                    Image.open(artifact_out_path).convert("RGB").save(keyframe_png)
 
                 elapsed_ms = int((time.perf_counter() - t_shot0) * 1000)
                 cand = {
                     "shot_id": shot.shot_id,
                     "stage": stage.value,
                     "logical_device_id": gpu_id,
-                    "model_id": video_model_id if stage == RenderStage.FINAL else image_model_id,
+                    "model_id": (
+                        f"{video_backend_kind.value}:{video_model_id}"
+                        if stage == RenderStage.FINAL
+                        else image_model_id
+                    ),
                     "effective_precision": "bf16",
                     "cache_hit": False,
                     "attempts": attempt,
                     "qc_report": qc_rep.model_dump(mode="json"),
                     "needs_human_review": not qc_rep.passed,
-                    "artifact_path": ipc_resp.output_artifact_path,
+                    "artifact_path": artifact_out_path,
                     "render_hash": shot.content_hash(stage_override=stage),
                     "elapsed_ms": elapsed_ms,
                 }
@@ -1119,7 +1166,7 @@ def _render_worker_impl(
                     best_job = cand
                     best_qc_passed = qc_rep.passed
                     best_kf_png = keyframe_png
-                    best_art_path = ipc_resp.output_artifact_path
+                    best_art_path = artifact_out_path
                 if qc_rep.passed:
                     break
                 seed += 101 * attempt
@@ -1130,7 +1177,7 @@ def _render_worker_impl(
             if stage == RenderStage.FINAL and best_qc_passed:
                 target_frames = max(25, round(shot.duration_ms * wan_fps / 1000.0))
                 src_kf = best_kf_png if (best_kf_png is not None and best_kf_png.exists()) else Path(best_art_path)
-                pending_wan.append(
+                pending_video.append(
                     {
                         "result_idx": idx_in_res,
                         "shot": shot,
@@ -1143,34 +1190,39 @@ def _render_worker_impl(
                     }
                 )
 
-    if stage == RenderStage.FINAL and pending_wan:
-        # Release SDXL before loading Wan 2.2 so 96GB GPUs can run chained Wan inference
-        del img_pipe
-        torch.cuda.empty_cache()
+    if stage == RenderStage.FINAL and pending_video:
+        if not keep_image_model_resident:
+            del img_pipe
+            torch.cuda.empty_cache()
 
         t_wload0 = time.perf_counter()
-        vid_pipe = load_wan22_i2v_pipeline(
-            video_model_id,
-            device=device,
-            dtype=dtype,
+        v_cfg = VideoBackendConfig(
+            backend=video_backend_kind,
+            model_id=video_model_id,
+            rwkv_checkpoint=rwkv_checkpoint,
+            kernel_backend=KernelBackend(rwkv_kernel_str),
+            compile_model=compile_video,
             init_from_config=init_from_config,
+            enable_vae_tiling=True,
+            bf16_locked=is_rocm,
         )
-        vid_pipe.set_progress_bar_config(disable=True)
-        if hasattr(vid_pipe.vae, "enable_tiling"):
-            vid_pipe.vae.enable_tiling()
+        video_engine = create_video_backend(v_cfg)
+        video_backend_info = video_engine.load(device=device, dtype=dtype)
         load_sec += time.perf_counter() - t_wload0
 
         eff_wbs = max(1, wan_batch_size)
         prev_final_img = None
-        has_any_chain = any(item["shot"].chain_from_prev for item in pending_wan)
+        prev_video_state = None
+        has_any_chain = any(item["shot"].chain_from_prev for item in pending_video)
 
         idx_ptr = 0
-        while idx_ptr < len(pending_wan):
-            item0 = pending_wan[idx_ptr]
-            batch = pending_wan[idx_ptr : idx_ptr + eff_wbs]
+        while idx_ptr < len(pending_video):
+            item0 = pending_video[idx_ptr]
+            batch = pending_video[idx_ptr : idx_ptr + eff_wbs]
             bw, bh = item0["kf_w"], item0["kf_h"]
             can_batch = (
-                not has_any_chain
+                video_engine.supports_batching
+                and not has_any_chain
                 and len(batch) > 1
                 and all(
                     it["kf_w"] == bw
@@ -1183,78 +1235,76 @@ def _render_worker_impl(
             ran_batched = False
             if can_batch:
                 try:
-                    batch_frames = _snap_wan_frame_count(
-                        max(it["wan_frames"] for it in batch), min_frames=25, max_frames=wan_max_frames
-                    )
-                    out_frames = vid_pipe(
-                        image=[it["kf_graded"] for it in batch],
-                        prompt=[_wan_motion_prompt(it["shot"]) for it in batch],
-                        negative_prompt=[_WAN_VIDEO_NEG for _ in batch],
-                        height=bh,
-                        width=bw,
-                        num_frames=batch_frames,
-                        num_inference_steps=wan_steps,
-                        guidance_scale=wan_cfg,
-                        generator=[
-                            torch.Generator(device=device).manual_seed(it["seed"] + 7)
-                            for it in batch
-                        ],
-                    ).frames
+                    batch_reqs = [
+                        VideoGenRequest(
+                            shot_id=it["shot"].shot_id,
+                            start_image=it["kf_graded"],
+                            prompt=_wan_motion_prompt(it["shot"]),
+                            negative_prompt=_WAN_VIDEO_NEG,
+                            width=bw,
+                            height=bh,
+                            target_frames=it["wan_frames"],
+                            max_seg_frames=wan_max_frames,
+                            steps=wan_steps,
+                            guidance_scale=wan_cfg,
+                            seed=it["seed"],
+                            out_path=stage_dir / f"{it['shot'].shot_id}.mp4",
+                        )
+                        for it in batch
+                    ]
+                    batch_res = video_engine.generate_batch(batch_reqs)
                     batch_ms = int((time.perf_counter() - t_b0) * 1000)
                     per_item_ms = max(1, batch_ms // len(batch))
-                    for bi, it in enumerate(batch):
-                        clip_path = stage_dir / f"{it['shot'].shot_id}.mp4"
-                        nf = _write_wan_clip(
-                            out_frames[bi], clip_path, wan_fps, it["wan_frames"]
-                        )
-                        shot_results[it["result_idx"]]["artifact_path"] = str(clip_path)
+                    for bi, (it, vres) in enumerate(zip(batch, batch_res)):
+                        del bi
+                        shot_results[it["result_idx"]]["artifact_path"] = str(vres.out_path)
                         shot_results[it["result_idx"]]["elapsed_ms"] += per_item_ms
-                        total_video_frames += nf
+                        total_video_frames += vres.num_frames
                     ran_batched = True
                     idx_ptr += len(batch)
                 except (torch.cuda.OutOfMemoryError, RuntimeError, ValueError) as exc:
-                    print(f"[WARN] GPU {gpu_id} Wan batch={len(batch)} fallback to sequential: {exc}")
+                    print(f"[WARN] GPU {gpu_id} video batch={len(batch)} fallback to sequential: {exc}")
                     torch.cuda.empty_cache()
 
             if not ran_batched:
                 item = item0
                 t_i0 = time.perf_counter()
-                start_img = (
-                    prev_final_img
-                    if (item["shot"].chain_from_prev and prev_final_img is not None)
-                    else item["kf_graded"]
-                )
-                if (
-                    item["shot"].chain_from_prev
-                    and prev_final_img is not None
-                    and item["keyframe_png"] is not None
-                ):
+                is_chained = bool(item["shot"].chain_from_prev and prev_final_img is not None)
+                start_img = prev_final_img if is_chained else item["kf_graded"]
+                if is_chained and item["keyframe_png"] is not None:
                     start_img.save(item["keyframe_png"])
 
-                clip_path = stage_dir / f"{item['shot'].shot_id}.mp4"
-                nf, last_frame_pil = _render_wan_chained_clip(
-                    vid_pipe=vid_pipe,
-                    start_img=start_img,
+                incoming_state = (
+                    prev_video_state
+                    if (is_chained and video_engine.supports_state_passing)
+                    else None
+                )
+                req = VideoGenRequest(
+                    shot_id=item["shot"].shot_id,
+                    start_image=start_img,
                     prompt=_wan_motion_prompt(item["shot"]),
-                    neg_prompt=_WAN_VIDEO_NEG,
+                    negative_prompt=_WAN_VIDEO_NEG,
                     width=item["kf_w"],
                     height=item["kf_h"],
                     target_frames=item["wan_frames"],
                     max_seg_frames=wan_max_frames,
                     steps=wan_steps,
                     guidance_scale=wan_cfg,
-                    fps=wan_fps,
-                    device=device,
                     seed=item["seed"],
-                    out_path=clip_path,
+                    out_path=stage_dir / f"{item['shot'].shot_id}.mp4",
+                    prev_state=incoming_state,
                 )
-                prev_final_img = last_frame_pil
-                shot_results[item["result_idx"]]["artifact_path"] = str(clip_path)
+                vres = video_engine.generate_clip(req)
+                prev_final_img = vres.last_frame
+                prev_video_state = vres.next_state
+                shot_results[item["result_idx"]]["artifact_path"] = str(vres.out_path)
                 shot_results[item["result_idx"]]["elapsed_ms"] += int(
                     (time.perf_counter() - t_i0) * 1000
                 )
-                total_video_frames += nf
+                total_video_frames += vres.num_frames
                 idx_ptr += 1
+
+        video_engine.unload()
 
     torch.cuda.synchronize(device)
     work_sec = time.perf_counter() - t_work0
@@ -1266,6 +1316,8 @@ def _render_worker_impl(
             "work_sec": round(work_sec, 2),
             "peak_vram_mb": round(peak_vram_mb, 1),
             "video_frames": total_video_frames,
+            "video_backend": video_backend_kind.value,
+            "video_backend_info": video_backend_info,
             "results": shot_results,
         }
     )
@@ -1273,7 +1325,7 @@ def _render_worker_impl(
 
 def render_storyboard_4gpu(
     storyboard: Storyboard,
-    socket_path: str | Path,
+    socket_path: Optional[str | Path],
     project_dir: Path | str,
     stage: RenderStage,
     image_model_id: str = "cagliostrolab/animagine-xl-4.0",
@@ -1285,8 +1337,13 @@ def render_storyboard_4gpu(
     wan_batch_size: int = 2,
     only_shot_ids: Optional[set[str]] = None,
     init_from_config: bool = False,
+    video_backend: str = "wan22",
+    rwkv_checkpoint: Optional[str] = None,
+    rwkv_kernel: str = "auto",
+    compile_video: bool = False,
+    keep_image_model_resident: bool = False,
 ) -> tuple[StageRunSummary, Dict[str, Any]]:
-    """Execute real 4-GPU resident Diffusers + C++ CUDA engine rendering for a full Storyboard."""
+    """Execute multi-GPU resident Diffusers + pluggable VideoGeneratorBackend (Wan 2.2 / RWKV-7)."""
     proj_root = Path(project_dir)
     stage_dir = proj_root / stage.value
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -1377,7 +1434,7 @@ def render_storyboard_4gpu(
                     shards[gid],
                     sb_json,
                     stage.value,
-                    str(socket_path),
+                    str(socket_path) if socket_path else "",
                     str(stage_dir),
                     image_model_id,
                     video_model_id,
@@ -1388,6 +1445,11 @@ def render_storyboard_4gpu(
                     scene_plate_paths,
                     char_plate_paths,
                     init_from_config,
+                    video_backend,
+                    rwkv_checkpoint,
+                    rwkv_kernel,
+                    compile_video,
+                    keep_image_model_resident,
                     q,
                 ),
             )
@@ -1430,6 +1492,7 @@ def render_storyboard_4gpu(
     )
     perf = {
         "stage": stage.value,
+        "video_backend": video_backend,
         "weight_mode": "exact_arch_from_config_benchmark" if init_from_config else "pretrained_safetensors",
         "num_gpus": num_gpus,
         "wall_sec": round(wall_sec, 2),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import subprocess
@@ -55,6 +56,25 @@ def main() -> None:
     parser.add_argument("--dataset-batch-size", type=int, default=4)
     parser.add_argument("--image-model", default=str(Path.home() / "cinema-models" / "flux-kontext"))
     parser.add_argument("--video-model", default=str(Path.home() / "cinema-models" / "wan2.2-i2v-a14b"))
+    parser.add_argument(
+        "--video-backend",
+        default="wan22",
+        choices=["wan22", "rwkv_hybrid", "rwkv_pure"],
+        help="Video generation backend: wan22 baseline, rwkv_hybrid (3:1 fused), or rwkv_pure (100% RWKV-7).",
+    )
+    parser.add_argument("--rwkv-checkpoint", default="", help="Optional path to trained rwkv_video_fusion.safetensors or dir.")
+    parser.add_argument("--rwkv-kernel", default="auto", choices=["auto", "fla", "torch"])
+    parser.add_argument("--compile-video", action="store_true", help="Enable torch.compile on the video backbone.")
+    parser.add_argument(
+        "--keep-resident",
+        action="store_true",
+        help="Keep keyframe model resident on 96GB GPUs instead of unloading before video stage.",
+    )
+    parser.add_argument(
+        "--use-cpp-engine",
+        action="store_true",
+        help="Opt-in legacy C++ Protobuf/SHM engine server (default: direct Python-native zero-PPM path).",
+    )
     parser.add_argument("--lora-steps", type=int, default=40)
     parser.add_argument("--lora-lr", type=float, default=6e-5)
     parser.add_argument("--train-batch-size", type=int, default=4)
@@ -221,14 +241,48 @@ def main() -> None:
     ds_perf = ds_perfs[selected_char_ids[0]] if len(selected_char_ids) == 1 else ds_perfs
     train_metrics = lora_train_metrics[selected_char_ids[0]] if len(selected_char_ids) == 1 else lora_train_metrics
 
-    server_bin = ROOT_DIR / "engine" / "build-cuda" / "cinema_engine_server"
-    if not server_bin.exists():
-        raise FileNotFoundError(f"CUDA engine binary missing: {server_bin}")
-    sock_path = Path("/tmp/cinema_engine_cuda_e2e.sock")
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    if args.use_cpp_engine:
+        server_bin = ROOT_DIR / "engine" / ("build-rocm" if is_rocm else "build-cuda") / "cinema_engine_server"
+        if not server_bin.exists():
+            raise FileNotFoundError(f"C++ engine binary missing: {server_bin}")
+        sock_path: Path | None = Path("/tmp/cinema_engine_cuda_e2e.sock")
+        engine_ctx = EngineProcessManager(
+            server_bin,
+            sock_path,
+            topology="rocm_mi250_8gcd_bf16" if is_rocm else "cuda_pro6000_4x",
+        )
+    else:
+        sock_path = None
+        engine_ctx = nullcontext(None)
 
-    with EngineProcessManager(server_bin, sock_path, topology="cuda_pro6000_4x"):
-        with EngineIpcClient(sock_path) as probe:
-            cluster_info = probe.get_cluster_info()
+    with engine_ctx:
+        if sock_path is not None:
+            with EngineIpcClient(sock_path) as probe:
+                ci = probe.get_cluster_info()
+                cluster_dict = {
+                    "backend": ci.backend.name,
+                    "engine_version": ci.engine_version,
+                    "devices": [
+                        {"logical_id": d.logical_id, "name": d.name, "total_vram_mb": d.total_vram_mb}
+                        for d in ci.devices
+                    ],
+                }
+        else:
+            cluster_dict = {
+                "backend": "ROCM_PYTHON_NATIVE" if is_rocm else "CUDA_PYTHON_NATIVE",
+                "engine_version": f"pytorch-{torch.__version__}",
+                "devices": [
+                    {
+                        "logical_id": i,
+                        "name": torch.cuda.get_device_name(i),
+                        "total_vram_mb": int(torch.cuda.get_device_properties(i).total_memory // (1024 * 1024)),
+                    }
+                    for i in range(num_gpus)
+                ],
+            }
+
+        rwkv_ckpt_opt = str(Path(args.rwkv_checkpoint).expanduser()) if args.rwkv_checkpoint.strip() else None
 
         anim_summary, anim_perf = render_storyboard_4gpu(
             storyboard=storyboard,
@@ -241,6 +295,11 @@ def main() -> None:
             num_gpus=num_gpus,
             only_shot_ids=only_shot_set,
             init_from_config=args.init_from_config,
+            video_backend=args.video_backend,
+            rwkv_checkpoint=rwkv_ckpt_opt,
+            rwkv_kernel=args.rwkv_kernel,
+            compile_video=args.compile_video,
+            keep_image_model_resident=args.keep_resident,
         )
         anim_post = master_project_video(
             storyboard=storyboard,
@@ -272,6 +331,11 @@ def main() -> None:
                 wan_batch_size=args.wan_batch_size,
                 only_shot_ids=only_shot_set,
                 init_from_config=args.init_from_config,
+                video_backend=args.video_backend,
+                rwkv_checkpoint=rwkv_ckpt_opt,
+                rwkv_kernel=args.rwkv_kernel,
+                compile_video=args.compile_video,
+                keep_image_model_resident=args.keep_resident,
             )
             final_post = master_project_video(
                 storyboard=storyboard,
@@ -330,20 +394,11 @@ def main() -> None:
     total_wall_sec = round(time.perf_counter() - t_total0, 2)
     report = {
         "project_id": args.project_id,
+        "video_backend": args.video_backend,
+        "rwkv_checkpoint": rwkv_ckpt_opt,
         "weight_mode": "exact_arch_from_config_benchmark" if args.init_from_config else "pretrained_safetensors",
         "total_wall_sec": total_wall_sec,
-        "cluster": {
-            "backend": cluster_info.backend.name,
-            "engine_version": cluster_info.engine_version,
-            "devices": [
-                {
-                    "logical_id": d.logical_id,
-                    "name": d.name,
-                    "total_vram_mb": d.total_vram_mb,
-                }
-                for d in cluster_info.devices
-            ],
-        },
+        "cluster": cluster_dict,
         "dataset_generation": ds_perf,
         "lora_self_training": train_metrics,
         "animatic_stage": anim_perf,

@@ -9,19 +9,21 @@ Unified, industrial-grade **three-track anime & cinema video generation pipeline
 ```text
 cinema-pipeline/
 ├── assets/          # Global Asset Library (characters, scenes, cel styles, 3D LUTs, audio_bank)
+├── docs/            # Handover & RWKV-7 migration architecture documentation
 ├── ingestion/       # Three input compilers -> Audio-First locked storyboard.json
 │   ├── manga_track.py   # Track 1: Manga-to-Anime (panels + dialogue bubbles)
 │   ├── script_track.py  # Track 2: Original / Fan-Made Script-to-Cinema
 │   └── zero_track.py    # Track 3: Zero-to-Video (raw creative brief -> full storyboard)
-├── schemas/         # Pydantic v2 contracts (storyboard.py, assets.py)
-├── engine/          # Decoupled C++20 binary inference server (Protobuf UDS + POSIX SHM)
-│   ├── proto/cinema_engine.proto
-│   └── src/backends/{mock_backend.cpp, cuda_backend.cpp, rocm_backend.cpp}
-├── workers/         # Concurrent N-logical-GPU affinity scheduler, router & zero-copy IPC client
+├── models/          # RWKV-7 spatiotemporal video fusion modules (Wan 2.2 Attention -> Bi/Causal-WKV7)
+│   └── rwkv_video/      # config.py, wkv7_ops.py (FLA/Triton + PyTorch FP32 state), wan_surgery.py
+├── schemas/         # Pydantic v2 contracts (storyboard.py, assets.py, world_bible.py)
+├── engine/          # Optional legacy C++20 IPC server (default runtime now uses Python-native resident mode)
+├── workers/         # Multi-GPU resident runtime + pluggable video_backends (wan22, rwkv_hybrid, rwkv_pure, mock)
+├── training/        # 3D-VAE latent pre-encoder + Wan2.2->RWKV-7 Stage 1/2 distillation + LoRA trainers
 ├── qc_and_post/     # Automated consistency QC retry loop + unified 3D LUT & FFmpeg mastering
 ├── projects/        # Per-episode workspaces (storyboard.json, audio/, animatic/, final/, post/)
-├── scripts/         # CLI runner (scripts/run_pipeline.py)
-└── tests/           # Unit + live C++ Protobuf/SHM integration tests
+├── scripts/         # CLI runners (scripts/run_gpu_e2e.py, scripts/run_pipeline.py)
+└── tests/           # Unit, RWKV fusion & C++ IPC integration tests
 ```
 
 ## Core Design Principles
@@ -53,7 +55,38 @@ cmake --build engine/build -j
 .venv/bin/python scripts/run_pipeline.py demo-e2e --topology rocm_mi250_8gcd_bf16
 ```
 
-## Compiling on GPU Compute Servers
+## RWKV-7 Video Fusion Quickstart (GPU Servers: 4× RTX PRO 6000 / 8× MI250 GCD)
+
+```bash
+# 1. Pre-encode QC-passed datalake clips into 3D-VAE + UMT5 latent shards
+torchrun --nproc_per_node=4 training/encode_rwkv_latents.py \
+  --model-id ~/cinema-models/wan2.2-i2v-a14b \
+  --manifest projects/chronolith/ep01/rwkv_datalake/manifest.jsonl \
+  --output-dir projects/chronolith/ep01/rwkv_latents
+
+# 2. Stage 1: Layer-wise Attention -> RWKV-7 alignment distillation (Hybrid 3:1)
+torchrun --nproc_per_node=4 training/train_rwkv_video_fusion.py \
+  --stage align --fusion-mode hybrid_3_1 --kernel-backend auto \
+  --model-id ~/cinema-models/wan2.2-i2v-a14b \
+  --latents-manifest projects/chronolith/ep01/rwkv_latents/latents_manifest.jsonl \
+  --output-dir checkpoints/rwkv7_hybrid_stage1 --steps 500
+
+# 3. Stage 2: End-to-end Rectified Flow + Teacher Velocity distillation
+torchrun --nproc_per_node=4 training/train_rwkv_video_fusion.py \
+  --stage flow --fusion-mode hybrid_3_1 --kernel-backend auto \
+  --resume-rwkv-checkpoint checkpoints/rwkv7_hybrid_stage1 \
+  --model-id ~/cinema-models/wan2.2-i2v-a14b \
+  --latents-manifest projects/chronolith/ep01/rwkv_latents/latents_manifest.jsonl \
+  --output-dir checkpoints/rwkv7_hybrid_stage2 --steps 1000
+
+# 4. Run full E2E generation with fused RWKV-7 backend (Python-native resident mode, zero C++ PPM roundtrip)
+python scripts/run_gpu_e2e.py \
+  --video-backend rwkv_hybrid \
+  --rwkv-checkpoint checkpoints/rwkv7_hybrid_stage2 \
+  --rwkv-kernel auto --keep-resident
+```
+
+## Compiling Legacy Optional C++ Engine (if `--use-cpp-engine` is needed)
 
 ### 4× NVIDIA RTX PRO 6000 (CUDA)
 ```bash

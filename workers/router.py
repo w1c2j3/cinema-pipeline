@@ -20,10 +20,11 @@ class RouteDecision:
     cfg_scale: float
     width: int
     height: int
+    video_backend: str = "wan22"
 
     def affinity_key(self) -> tuple[str, tuple[str, ...]]:
         """Key used by the scheduler to batch shots onto GPUs with warm weights."""
-        return (self.model_id, tuple(sorted(self.lora_ids)))
+        return (f"{self.video_backend}:{self.model_id}", tuple(sorted(self.lora_ids)))
 
 
 _BASE_MODEL_BY_SHOT_TYPE = {
@@ -31,6 +32,11 @@ _BASE_MODEL_BY_SHOT_TYPE = {
     ShotType.ACTION: "anime-action-dit-14b",
     ShotType.ANIME_KEY: "anime-cel-dit-14b",
     ShotType.TRANSITION: "anime-flf-transition-14b",
+}
+
+_RWKV_MODEL_BY_BACKEND = {
+    "rwkv_hybrid": "rwkv7-hybrid-3to1-i2v",
+    "rwkv_pure": "rwkv7-pure-i2v",
 }
 
 
@@ -50,7 +56,13 @@ def route_shot(
     bf16_locked: bool,
 ) -> RouteDecision:
     """Select model, precision, and stage hyperparameters for a shot."""
-    model_id = shot.render_policy.model_override or _BASE_MODEL_BY_SHOT_TYPE[shot.shot_type]
+    v_backend = getattr(shot.render_policy, "video_backend", "wan22") or "wan22"
+    if shot.render_policy.model_override:
+        model_id = shot.render_policy.model_override
+    elif v_backend in _RWKV_MODEL_BY_BACKEND:
+        model_id = _RWKV_MODEL_BY_BACKEND[v_backend]
+    else:
+        model_id = _BASE_MODEL_BY_SHOT_TYPE[shot.shot_type]
 
     if bf16_locked or backend_kind == BackendKind.ROCM:
         # 4x MI250 (8x 64GB GCD) strictly runs full-precision BF16
@@ -80,4 +92,5 @@ def route_shot(
         cfg_scale=cfg_scale,
         width=width,
         height=height,
+        video_backend=v_backend,
     )
