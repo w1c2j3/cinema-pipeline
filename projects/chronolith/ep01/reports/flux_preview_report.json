@@ -1,0 +1,104 @@
+{
+  "project_id": "chronolith_dining_flagship",
+  "weight_mode": "pretrained_safetensors",
+  "total_wall_sec": 111.37,
+  "cluster": {
+    "backend": "CUDA",
+    "engine_version": "0.2.0-cuda13",
+    "devices": [
+      {
+        "logical_id": 0,
+        "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "total_vram_mb": 97250
+      },
+      {
+        "logical_id": 1,
+        "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "total_vram_mb": 97250
+      },
+      {
+        "logical_id": 2,
+        "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "total_vram_mb": 97250
+      },
+      {
+        "logical_id": 3,
+        "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "total_vram_mb": 97250
+      }
+    ]
+  },
+  "dataset_generation": {
+    "mode": "flux_kontext_reference_locked"
+  },
+  "lora_self_training": {
+    "mode": "flux_kontext_reference_locked"
+  },
+  "animatic_stage": {
+    "stage": "animatic",
+    "weight_mode": "pretrained_safetensors",
+    "num_gpus": 4,
+    "wall_sec": 51.29,
+    "total_shots": 5,
+    "total_video_frames": 0,
+    "video_fps_throughput": 0.0,
+    "worker_stats": [
+      {
+        "gpu_id": 0,
+        "load_sec": 9.58,
+        "work_sec": 34.09,
+        "peak_vram_mb": 41630.0,
+        "video_frames": 0
+      },
+      {
+        "gpu_id": 1,
+        "load_sec": 11.84,
+        "work_sec": 36.16,
+        "peak_vram_mb": 41630.0,
+        "video_frames": 0
+      },
+      {
+        "gpu_id": 2,
+        "load_sec": 11.81,
+        "work_sec": 35.27,
+        "peak_vram_mb": 41630.0,
+        "video_frames": 0
+      },
+      {
+        "gpu_id": 3,
+        "load_sec": 11.81,
+        "work_sec": 36.23,
+        "peak_vram_mb": 41630.0,
+        "video_frames": 0
+      }
+    ]
+  },
+  "animatic_post": {
+    "project_id": "chronolith_dining_flagship",
+    "stage": "animatic",
+    "status": "mastered_mp4",
+    "ffmpeg_available": true,
+    "ffmpeg_binary": "/home/chase/cinema-pipeline/.venv/lib/python3.12/site-packages/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9.0.2",
+    "video_encoder": "libx264",
+    "lut_path": "/home/chase/cinema-pipeline/assets/styles/chronolith_35mm_fma.cube",
+    "subtitles_srt_path": "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/post/subtitles.srt",
+    "master_script_path": "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/post/render_master_animatic.sh",
+    "output_video_path": "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/post/chronolith_dining_flagship_animatic.mp4",
+    "total_duration_ms": 29251,
+    "fps": 24,
+    "shot_clips": [
+      "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/animatic/script_sc_01_b01_keyframe.ppm",
+      "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/animatic/script_sc_01_b02_keyframe.ppm",
+      "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/animatic/script_sc_01_b03_keyframe.ppm",
+      "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/animatic/script_sc_01_b04_keyframe.ppm",
+      "/home/chase/cinema-pipeline/projects/chronolith_dining_flagship/animatic/script_sc_01_b05_keyframe.ppm"
+    ]
+  },
+  "final_stage": {},
+  "final_post": {},
+  "wan22_dataset_jsonl": null,
+  "wan22_lora_self_training": {},
+  "rwkv_datalake_manifest": null,
+  "qc_passed": 5,
+  "qc_total": 5
+}

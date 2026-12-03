@@ -1,0 +1,96 @@
+{
+  "model": "/home/chase/cinema-models/flux-kontext",
+  "steps": 36,
+  "guidance_scale": 3.5,
+  "requested_size": [
+    1280,
+    720
+  ],
+  "total_wall_sec": 73.01,
+  "grids": {
+    "linche": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/lookdev_grid_linche.png",
+    "holden": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/lookdev_grid_holden.png"
+  },
+  "styles": [
+    {
+      "gpu_id": 0,
+      "style": "style_a_analog95",
+      "label": "A: 1995 Analog Theatrical Anime (Ghost in the Shell / Jin-Roh)",
+      "linche_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_a_analog95_01_linche.png",
+      "holden_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_a_analog95_02_holden.png",
+      "linche_size": [
+        1360,
+        768
+      ],
+      "holden_size": [
+        1360,
+        768
+      ],
+      "linche_seed": 9501,
+      "holden_seed": 9701,
+      "used_prompt_2": true,
+      "elapsed_sec": 63.77,
+      "peak_vram_gb": 33.84
+    },
+    {
+      "gpu_id": 1,
+      "style": "style_b_painted_cinema",
+      "label": "B: Painted Anime Feature (Violet Evergarden / Shinkai Interior)",
+      "linche_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_b_painted_cinema_01_linche.png",
+      "holden_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_b_painted_cinema_02_holden.png",
+      "linche_size": [
+        1360,
+        768
+      ],
+      "holden_size": [
+        1360,
+        768
+      ],
+      "linche_seed": 9532,
+      "holden_seed": 9732,
+      "used_prompt_2": true,
+      "elapsed_sec": 68.39,
+      "peak_vram_gb": 33.84
+    },
+    {
+      "gpu_id": 2,
+      "style": "style_c_arcane_oil",
+      "label": "C: Painterly Oil/Gouache 2.5D Film (Arcane / Dishonored Concept)",
+      "linche_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_c_arcane_oil_01_linche.png",
+      "holden_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_c_arcane_oil_02_holden.png",
+      "linche_size": [
+        1360,
+        768
+      ],
+      "holden_size": [
+        1360,
+        768
+      ],
+      "linche_seed": 9563,
+      "holden_seed": 9763,
+      "used_prompt_2": true,
+      "elapsed_sec": 66.44,
+      "peak_vram_gb": 33.84
+    },
+    {
+      "gpu_id": 3,
+      "style": "style_d_gritty_seinen",
+      "label": "D: Gritty Realistic Seinen Drama (Monster / MAPPA Film)",
+      "linche_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_d_gritty_seinen_01_linche.png",
+      "holden_path": "/home/chase/cinema-pipeline/projects/chronolith/world/lookdev/style_d_gritty_seinen_02_holden.png",
+      "linche_size": [
+        1360,
+        768
+      ],
+      "holden_size": [
+        1360,
+        768
+      ],
+      "linche_seed": 9594,
+      "holden_seed": 9794,
+      "used_prompt_2": true,
+      "elapsed_sec": 67.96,
+      "peak_vram_gb": 33.84
+    }
+  ]
+}

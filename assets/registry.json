@@ -1,0 +1,85 @@
+{
+  "characters": {
+    "char_akira": {
+      "id": "char_akira",
+      "name": "Akira Kurosawa",
+      "version": "1.0.0",
+      "sha256": "2b7727d7a225a4ef953ff166467058f372813e8d0d57d617905ac73d62e64afd",
+      "reference_images": [
+        "/home/chase/myself/phone/cinema-pipeline/assets/characters/char_akira_sheet.json"
+      ],
+      "lora_path": "/home/chase/myself/phone/cinema-pipeline/assets/characters/lora_akira_v1.safetensors",
+      "voice_id": "voice_akira_jp_calm",
+      "palette_hex": [
+        "#1B2438",
+        "#D9383A",
+        "#E6ECF5"
+      ],
+      "prompt_anchor": "1girl anime protagonist, silver short hair, amber eyes, dark navy trench coat with crimson trim"
+    },
+    "char_ren": {
+      "id": "char_ren",
+      "name": "Ren Tachibana",
+      "version": "1.0.0",
+      "sha256": "e5df4a03ec88c70d7789cd80d1558d6a5376c9a0442ed635a5fdb5c00e8c20d1",
+      "reference_images": [
+        "/home/chase/myself/phone/cinema-pipeline/assets/characters/char_ren_sheet.json"
+      ],
+      "lora_path": "/home/chase/myself/phone/cinema-pipeline/assets/characters/lora_ren_v1.safetensors",
+      "voice_id": "voice_ren_jp_sharp",
+      "palette_hex": [
+        "#1F2429",
+        "#28D7E5",
+        "#A8B8C8"
+      ],
+      "prompt_anchor": "1boy anime rival, jet black hair, cyan eyes, charcoal tactical jacket with cyan collar"
+    }
+  },
+  "scenes": {
+    "scene_neon_rooftop": {
+      "id": "scene_neon_rooftop",
+      "name": "Neon Rooftop Rain",
+      "version": "1.0.0",
+      "sha256": "5a30ffcbb119ed90e75c290400447b8ef89989416c172486458555bf8ec04a6f",
+      "reference_image": "/home/chase/myself/phone/cinema-pipeline/assets/scenes/scene_neon_rooftop.json",
+      "lighting": "dramatic rim light, cyan and magenta neon reflections",
+      "time_of_day": "midnight_rain",
+      "prompt_anchor": "rainy cyberpunk city rooftop at night, wet concrete puddles reflecting neon billboards"
+    },
+    "scene_shrine_alley": {
+      "id": "scene_shrine_alley",
+      "name": "Lantern Shrine Alley",
+      "version": "1.0.0",
+      "sha256": "b821ea6360ea4b0842372e3eb850396a64e901114e3be2d2a1260753b38c1740",
+      "reference_image": "/home/chase/myself/phone/cinema-pipeline/assets/scenes/scene_shrine_alley.json",
+      "lighting": "warm paper lantern key light with cool misty shadows",
+      "time_of_day": "dusk",
+      "prompt_anchor": "narrow misty Japanese back alley, glowing red lanterns, stone steps, torii gate silhouette"
+    }
+  },
+  "styles": {
+    "style_anime_cel_v1": {
+      "id": "style_anime_cel_v1",
+      "name": "Modern TV Anime Cel Shading",
+      "version": "1.0.0",
+      "sha256": "29b27fb8d10efb2d3c2e51affffe70e43182e778e9b5fba51551f362c8685cc9",
+      "lut_path": "/home/chase/myself/phone/cinema-pipeline/assets/styles/anime_cel_neutral.cube",
+      "base_model_family": "anime-dit-14b",
+      "default_fps": 24,
+      "anime_cadence": "on_twos_24fps",
+      "prompt_prefix": "high-budget Japanese TV anime frame, clean cel shading, expressive key animation, crisp ink lineart",
+      "negative_prompt": "photorealistic, 3d cgi, plastic skin, extra fingers, distorted face, lowres, watermark"
+    }
+  },
+  "audio": {
+    "bgm_cyber_rain": {
+      "id": "bgm_cyber_rain",
+      "kind": "bgm",
+      "path": "/home/chase/myself/phone/cinema-pipeline/assets/audio_bank/bgm_cyber_rain_16s.wav",
+      "duration_ms": 16000,
+      "bpm": 92.0,
+      "mood": "tense_cinematic",
+      "sha256": "32e9c6151ec61dde19d40dfac20df10230e76eb07ce1241e82d44eae8d4eb539"
+    }
+  }
+}

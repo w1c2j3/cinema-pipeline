@@ -1,0 +1,11 @@
+[project]
+name = "cinema-pipeline"
+version = "0.1.0"
+description = "Unified three-track anime & cinema video generation pipeline with decoupled C++20 CUDA/ROCm inference engine"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

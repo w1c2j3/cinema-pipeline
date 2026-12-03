@@ -1,0 +1,194 @@
+{
+  "worldview": {
+    "world_name": "铭晶纪年 · Chronolith Chronicles",
+    "era_and_setting": "wasteland industrial alternative medieval Europe, masonry arches bolted with rusted steam trusses, brass gears and steam trains, snow and soot",
+    "power_or_tech_rules": "Chronolith (Cinderstone) amber-glowing mineral crystals that record knowledge, copy memories with 10 percent fidelity loss per transfer, project history through brass lenses, teach skills, and burn as industrial heating fuel turning irreversibly into inert white ash",
+    "visual_tone": "Unreal Engine 5 stylized 3D game cutscene still, Zenless Zone Zero 3D character model aesthetics, lineless smooth 3D anime-stylized adult character rendering with soft subsurface scattering, luminous stylized 3D eyes, sculptural multi-layered 3D hair with specular sheen, ultra-detailed PBR wool canvas brass and dark mahogany textures, dramatic warm amber tungsten rim lighting against deep Prussian-blue shadows, cinematic shallow bokeh depth of field",
+    "color_palette_hex": [
+      "#242830",
+      "#C98A3E",
+      "#8F3D2E",
+      "#D9D2C5",
+      "#4B5D67"
+    ],
+    "forbidden_elements": "lowres, bad anatomy, bad hands, worst quality, low quality, low score, bad score, 2D black ink outlines, thick black comic lineart, flat cel shading, two-tone shadows, chibi, super deformed, loli, shota, childish, cartoon, doodle, sketch, character sheet, reference sheet, multiple views, grid, split screen, comic, 4koma, collage, multiple boys, multiple girls, crowd, snow indoors, snow on furniture, snow on seats, frost inside, lens flare, bloom, glare, blinding light, overexposed, harsh backlight, glowing aura, glowing particles, floating embers, fire sparks, energy ribbons, light rays, god rays, glossy, shiny, high contrast, dazzling, photorealistic, 3d cgi, cyberpunk, neon, watermark, signature, text, blurry",
+    "lut_preset": "chronolith_35mm_fma",
+    "bgm_preset": "bgm_chronolith_winter",
+    "training_lighting_palette": [
+      "soft diffused indoor lamp light",
+      "muted overcast winter daylight",
+      "gentle warm table lamp shadows",
+      "soft matte twilight outdoors",
+      "even overcast morning light on stone",
+      "calm low-contrast workshop light",
+      "muted dim corridor lantern light",
+      "soft flat daylight without glare",
+      "gentle warm hearth shadows",
+      "cool muted slate overcast sky",
+      "soft amber crystal light without bloom",
+      "calm warm tungsten evening light"
+    ]
+  },
+  "characters": [
+    {
+      "character_id": "char_linche",
+      "name": "林彻",
+      "trigger_token": "ch_linche",
+      "personality": {
+        "archetype": "pragmatic_craftsman",
+        "traits": [
+          "observant",
+          "compassionate",
+          "technically honest"
+        ],
+        "speech_style": "concise, practical, direct problem-solving",
+        "default_emotion": "calm",
+        "voice_language": "zh-CN",
+        "voice_preset": "zh-CN-YunxiNeural"
+      },
+      "appearance": {
+        "gender_tag": "1boy",
+        "hair": "24yo youthful sleek 3D stylized anime young man, clean-shaven angular jaw, tousled layered dark brown 3D hair with specular sheen",
+        "eyes": "vivid sharp amber stylized 3D eyes with crisp corneal catchlight, focused determined gaze",
+        "outfit": "tailored dark olive-khaki waxed canvas field coat with PBR seam stitching and leather straps, rich burgundy-crimson knitted wool scarf",
+        "distinctive_marks": "small antique brass jeweler lens clipped flat inside coat breast pocket",
+        "palette_hex": [
+          "#5C4E3C",
+          "#7D2E28",
+          "#C98A3E"
+        ]
+      },
+      "lora_path": null
+    },
+    {
+      "character_id": "char_holden",
+      "name": "霍尔德",
+      "trigger_token": "ch_holden",
+      "personality": {
+        "archetype": "rational_coordinator",
+        "traits": [
+          "composed",
+          "polite",
+          "data-driven pragmatist"
+        ],
+        "speech_style": "measured, transparent, respectful even in disagreement",
+        "default_emotion": "calm",
+        "voice_language": "zh-CN",
+        "voice_preset": "zh-CN-YunjianNeural"
+      },
+      "appearance": {
+        "gender_tag": "1boy",
+        "hair": "38yo mature sleek 3D stylized man, defined gaunt cheekbones, subtle crow's-feet, swept-back dark hair with silver-streaked temples, neat trimmed jaw stubble",
+        "eyes": "piercing cool grey stylized 3D eyes, calm stern authority",
+        "outfit": "structured charcoal-black wool military greatcoat with brushed brass buttons and epaulets, dark waistcoat, crisp white collar, black silk tie",
+        "distinctive_marks": "composed commanding presence",
+        "palette_hex": [
+          "#2B3038",
+          "#A3824A",
+          "#D6CFC4"
+        ]
+      },
+      "lora_path": null
+    },
+    {
+      "character_id": "char_sulan",
+      "name": "苏岚",
+      "trigger_token": "ch_sulan",
+      "personality": {
+        "archetype": "rail_courier_mechanic",
+        "traits": [
+          "sharp-minded",
+          "swift",
+          "forthright"
+        ],
+        "speech_style": "crisp, energetic, zero hesitation",
+        "default_emotion": "alert",
+        "voice_language": "zh-CN",
+        "voice_preset": "zh-CN-XiaoyiNeural"
+      },
+      "appearance": {
+        "gender_tag": "1girl",
+        "hair": "young woman, short brown ponytail",
+        "eyes": "sharp hazel eyes",
+        "outfit": "brown leather courier jacket, canvas satchel",
+        "distinctive_marks": "brass goggles on forehead",
+        "palette_hex": [
+          "#6B442E",
+          "#B68D4C",
+          "#3A464E"
+        ]
+      },
+      "lora_path": null
+    },
+    {
+      "character_id": "char_stoker",
+      "name": "老烧炉工",
+      "trigger_token": "ch_stoker",
+      "personality": {
+        "archetype": "veteran_furnace_tender",
+        "traits": [
+          "stoic",
+          "kind-hearted",
+          "resigned yet hopeful"
+        ],
+        "speech_style": "hoarse, unhurried, plainspoken",
+        "default_emotion": "gentle",
+        "voice_language": "zh-CN",
+        "voice_preset": "zh-CN-YunyangNeural"
+      },
+      "appearance": {
+        "gender_tag": "1boy",
+        "hair": "older man, grey hair under wool cap",
+        "eyes": "weathered brown eyes",
+        "outfit": "soot-stained heavy work apron, grey sweater",
+        "distinctive_marks": "calloused hands",
+        "palette_hex": [
+          "#3C3A38",
+          "#706B65",
+          "#C98A3E"
+        ]
+      },
+      "lora_path": null
+    }
+  ],
+  "scenes": [
+    {
+      "scene_id": "scene_ash_station",
+      "name": "灰烬驿站",
+      "environment": "snowy medieval stone railway viaduct, rusted iron trusses, steam locomotive, glowing amber oil lanterns",
+      "lighting": "glowing amber oil lanterns against cold slate winter snow",
+      "time_of_day": "snowstorm_night"
+    },
+    {
+      "scene_id": "scene_brass_shop",
+      "name": "老黄铜映镜铺",
+      "environment": "warm wooden repair workshop, brass optical lenses, shelves of glowing amber crystals, gaslamp",
+      "lighting": "warm brass gaslight and soft amber crystal glow on wooden workbench",
+      "time_of_day": "night"
+    },
+    {
+      "scene_id": "scene_white_furnace",
+      "name": "白灰大炉",
+      "environment": "towering riveted iron furnace tower in winter blizzard, swirling white ash, iron catwalks, roaring steam",
+      "lighting": "intense amber furnace mouth glow clashing with cold steel-blue winter mist",
+      "time_of_day": "snowstorm_night"
+    },
+    {
+      "scene_id": "scene_broken_bridge",
+      "name": "断桥矿坑口",
+      "environment": "ruined stone suspension bridge with iron cables over foggy canyon, mine entrance",
+      "lighting": "cold pale dawn mist with warm lantern markers along the mine trestle",
+      "time_of_day": "dawn"
+    },
+    {
+      "scene_id": "scene_train_dining",
+      "name": "蒸汽快车餐车",
+      "environment": "ornate vintage dark mahogany steam train dining car interior at night, richly grained wood paneling, red leather booths, ribbed brass twin wall sconces, polished wooden dining table with single-handle white porcelain black tea cups on saucers and leather geological ledger, arched side train windows showing passing dark pine forest silhouettes under a deep Prussian-blue starry night sky, solid dark mahogany wood paneling bulkhead",
+      "lighting": "warm tungsten rays from ribbed brass wall sconces with delicate volumetric dust motes, balanced deep cinematic shadows, cool Prussian-blue starry night glow outside arched side windows",
+      "time_of_day": "night"
+    }
+  ],
+  "story_seed": "During a fatal winter snowstorm, apprentice chronolith repairman Linche saves an old stoker's cracked memory crystal before meeting Imperial Coordinator Holden over hot black tea, where both rational men lay their depletion ledgers and mysterious 30-percent upper-city energy loss on the table.",
+  "target_platform": "horizontal_anime_16_9",
+  "target_duration_sec": 48
+}

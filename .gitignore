@@ -1,0 +1,32 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# CMake / C++ engine build outputs
+engine/build/
+engine/build-*/
+
+# Model weights & large intermediate tensors
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+*.engine
+*.trt
+*.ppm
+*.sock
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.log
