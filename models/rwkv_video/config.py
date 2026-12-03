@@ -35,9 +35,10 @@ class TemporalMode(str, Enum):
 class KernelBackend(str, Enum):
     """Execution kernel selector for WKV7 recurrence."""
 
-    AUTO = "auto"    # Prefer Triton FLA WKV7 (works on both CUDA SM120 & ROCm MI250), fallback to PyTorch
-    FLA = "fla"      # Require flash-linear-attention Triton WKV7 kernel
-    TORCH = "torch"  # Pure PyTorch FP32-state recurrence (universal fallback & verification reference)
+    AUTO = "auto"      # Prefer FLA Triton -> Built-in Fused Triton -> PyTorch FP32-state fallback
+    FLA = "fla"        # Require flash-linear-attention Triton WKV7 kernel
+    TRITON = "triton"  # Require built-in fused Triton WKV7 forward/backward kernel (CUDA & ROCm)
+    TORCH = "torch"    # Pure PyTorch FP32-state recurrence (CPU/GPU reference)
 
 
 class RWKVVideoConfig(BaseModel):
@@ -53,7 +54,29 @@ class RWKVVideoConfig(BaseModel):
     low_rank_iclr_dim: int = Field(default=64, ge=16, le=512)
     warm_start_from_wan: bool = Field(
         default=True,
-        description="Copy Q/K/V/O projections from original Wan 2.2 attn1 weights before distillation.",
+        description="Copy Q/K/V/O + norm_q/norm_k projections from original Wan 2.2 attn1 weights before distillation.",
+    )
+    use_progressive_bridge: bool = Field(
+        default=False,
+        description="Wrap replaced attn1 in (1-alpha)*Attn + alpha*RWKV7 bridge for zero-shock progressive distillation.",
+    )
+    bridge_alpha: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Initial blend factor alpha in [0, 1] when use_progressive_bridge=True.",
+    )
+    preserve_3d_rope: bool = Field(
+        default=True,
+        description="Apply Wan 2.2 3D Axial RoPE (rotary_emb) to RWKV-7 r/k before WKV7.",
+    )
+    enable_3d_token_shift: bool = Field(
+        default=True,
+        description="Enable zero-init causal-T / symmetric-HW depthwise 3D token shift before fused projection.",
+    )
+    enable_v_first: bool = Field(
+        default=True,
+        description="Enable RWKV-7 Goose cross-layer v_first value residual across all fused layers.",
     )
     enable_temporal_state_passing: bool = Field(
         default=True,

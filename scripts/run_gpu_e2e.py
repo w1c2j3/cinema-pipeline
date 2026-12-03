@@ -63,7 +63,7 @@ def main() -> None:
         help="Video generation backend: wan22 baseline, rwkv_hybrid (3:1 fused), or rwkv_pure (100% RWKV-7).",
     )
     parser.add_argument("--rwkv-checkpoint", default="", help="Optional path to trained rwkv_video_fusion.safetensors or dir.")
-    parser.add_argument("--rwkv-kernel", default="auto", choices=["auto", "fla", "torch"])
+    parser.add_argument("--rwkv-kernel", default="auto", choices=["auto", "fla", "triton", "torch"])
     parser.add_argument("--compile-video", action="store_true", help="Enable torch.compile on the video backbone.")
     parser.add_argument(
         "--keep-resident",

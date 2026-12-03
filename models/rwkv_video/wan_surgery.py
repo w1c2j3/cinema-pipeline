@@ -1,11 +1,13 @@
-"""Surgical Attention-to-RWKV-7 fusion into WanTransformer3DModel (Wan 2.2 5B / A14B).
+"""Surgical Attention-to-RWKV-7 fusion into WanTransformer3DModel & full Wan 2.2 Pipelines.
 
-Replaces `block.attn1` (3D Full Self-Attention) on configured transformer blocks with
-`SpatioTemporalRWKV7TimeMix`, while keeping Wan 2.2's Cross-Attention (`attn2`), FFN,
-AdaLN, PatchEmbed, and 3D Causal VAE completely intact.
-
-Also provides compact delta-checkpoint save/load (`rwkv_video_fusion.safetensors` +
-`rwkv_fusion_config.json`) so fused models never duplicate the 28GB Wan base weights.
+Upgrades in v2:
+  - `ProgressiveAttentionRWKVBridge`: `(1 - alpha) * wan_attn(x) + alpha * rwkv7(x)`
+      * Guarantees bit-exact Wan 2.2 equivalence at `alpha = 0.0` (zero quality shock!)
+      * Eliminates 28GB teacher `deepcopy` during Stage 1 alignment distillation
+      * Smoothly anneals `alpha: 0 -> 1`, then `prune_attention_bridges()` removes `wan_attn` cleanly
+  - Full `RWKVForwardContext` attached to the transformer (automatic `v_first` reset + `grid_thw` hook)
+  - Full Dual-Transformer MoE support (`pipe.transformer` + `pipe.transformer_2` for Wan2.2-I2V-A14B)
+  - Compact delta-checkpoint save/load supporting both single and dual transformers.
 """
 
 from __future__ import annotations
@@ -15,7 +17,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from models.rwkv_video.config import RWKVVideoConfig
-from models.rwkv_video.spatiotemporal_rwkv7 import RWKVStateBank, build_spatiotemporal_rwkv7_block
+from models.rwkv_video.spatiotemporal_rwkv7 import (
+    RWKVForwardContext,
+    RWKVStateBank,
+    build_spatiotemporal_rwkv7_block,
+)
 
 
 @dataclass
@@ -23,6 +29,8 @@ class FusionSummary:
     """Audit report returned after fusing RWKV-7 into a video transformer."""
 
     fusion_mode: str
+    use_progressive_bridge: bool
+    bridge_alpha: float
     total_layers: int
     replaced_layers: List[int]
     kept_attention_layers: List[int]
@@ -34,6 +42,8 @@ class FusionSummary:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "fusion_mode": self.fusion_mode,
+            "use_progressive_bridge": self.use_progressive_bridge,
+            "bridge_alpha": self.bridge_alpha,
             "total_layers": self.total_layers,
             "replaced_layers": self.replaced_layers,
             "kept_attention_layers": self.kept_attention_layers,
@@ -48,6 +58,8 @@ class FusionSummary:
 def _infer_block_dims(block: Any, transformer: Any) -> Tuple[int, int]:
     """Infer (hidden_size, num_heads) from a WanTransformerBlock and its parent transformer."""
     attn = getattr(block, "attn1", None)
+    if getattr(attn, "is_rwkv7_bridge", False):
+        attn = attn.teacher_attn
     hidden_size = None
     num_heads = None
 
@@ -75,19 +87,111 @@ def _infer_block_dims(block: Any, transformer: Any) -> Tuple[int, int]:
     return hidden_size, num_heads
 
 
-def _install_grid_thw_hook(transformer: Any, state_bank: RWKVStateBank) -> None:
-    """Register a lightweight forward pre-hook on `transformer.patch_embedding` to capture (T, H, W)."""
+def _build_progressive_bridge(
+    teacher_attn: Any,
+    rwkv_mod: Any,
+    layer_idx: int,
+    context: RWKVForwardContext,
+    initial_alpha: float = 0.0,
+):
+    """Build ProgressiveAttentionRWKVBridge wrapping frozen Wan attn1 + trainable RWKV-7."""
+    import torch
+    import torch.nn as nn
+
+    class ProgressiveAttentionRWKVBridge(nn.Module):
+        is_rwkv7_fused = True
+        is_rwkv7_bridge = True
+
+        def __init__(self):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.teacher_attn = teacher_attn
+            self.rwkv = rwkv_mod
+            self._context = context
+            self.register_buffer("alpha", torch.tensor(float(initial_alpha), dtype=torch.float32))
+            for p in self.teacher_attn.parameters():
+                p.requires_grad_(False)
+
+        def set_alpha(self, alpha: float) -> None:
+            self.alpha.fill_(float(max(0.0, min(1.0, alpha))))
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: Optional[torch.Tensor] = None,
+            attention_mask: Optional[torch.Tensor] = None,
+            rotary_emb: Optional[Any] = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            a = float(self.alpha.item())
+            need_teacher = (a < 1.0) or self._context.capture_bridge_pairs
+            need_student = (a > 0.0) or self._context.capture_bridge_pairs
+
+            teacher_out = None
+            if need_teacher:
+                with torch.no_grad():
+                    teacher_out = self.teacher_attn(
+                        hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        attention_mask=attention_mask,
+                        rotary_emb=rotary_emb,
+                        **kwargs,
+                    )
+                    if isinstance(teacher_out, tuple):
+                        teacher_out = teacher_out[0]
+
+            student_out = None
+            if need_student:
+                student_out = self.rwkv(
+                    hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    attention_mask=attention_mask,
+                    rotary_emb=rotary_emb,
+                    **kwargs,
+                )
+
+            if self._context.capture_bridge_pairs and student_out is not None and teacher_out is not None:
+                self._context.bridge_captures[self.layer_idx] = (student_out, teacher_out)
+
+            if a <= 0.0:
+                assert teacher_out is not None
+                return teacher_out
+            if a >= 1.0:
+                assert student_out is not None
+                return student_out
+            assert teacher_out is not None and student_out is not None
+            return ((1.0 - a) * teacher_out.float() + a * student_out.float()).to(dtype=hidden_states.dtype)
+
+    return ProgressiveAttentionRWKVBridge()
+
+
+def _install_transformer_hooks(transformer: Any, context: RWKVForwardContext) -> None:
+    """Install forward hooks to reset per-pass `v_first` and capture 3D latent `(T, H, W)` grid."""
+    if not getattr(transformer, "_rwkv_pre_hook_installed", False):
+        def _begin_pass(_mod: Any, _inputs: Any) -> None:
+            context.begin_forward()
+
+        transformer.register_forward_pre_hook(_begin_pass)
+        transformer._rwkv_pre_hook_installed = True
+
     patch_embed = getattr(transformer, "patch_embedding", None)
-    if patch_embed is None or getattr(transformer, "_rwkv_grid_hook_installed", False):
-        return
+    if patch_embed is not None and not getattr(transformer, "_rwkv_grid_hook_installed", False):
+        def _capture_grid(_mod: Any, _inputs: Any, output: Any) -> None:
+            if hasattr(output, "ndim") and output.ndim == 5:
+                thw = (int(output.shape[2]), int(output.shape[3]), int(output.shape[4]))
+                context.grid_thw = thw
+                context.state_bank.active_grid_thw = thw
 
-    def _capture_grid(_mod: Any, _inputs: Any, output: Any) -> None:
-        # Wan patch_embedding (Conv3d) outputs [B, D, T_p, H_p, W_p]
-        if hasattr(output, "ndim") and output.ndim == 5:
-            state_bank.active_grid_thw = (int(output.shape[2]), int(output.shape[3]), int(output.shape[4]))
+        patch_embed.register_forward_hook(_capture_grid)
+        transformer._rwkv_grid_hook_installed = True
 
-    patch_embed.register_forward_hook(_capture_grid)
-    transformer._rwkv_grid_hook_installed = True
+
+def _get_rwkv_submodule(attn1: Any) -> Optional[Any]:
+    if getattr(attn1, "is_rwkv7_bridge", False):
+        return attn1.rwkv
+    if getattr(attn1, "is_rwkv7_fused", False):
+        return attn1
+    return None
 
 
 def fuse_rwkv7_into_wan_transformer(
@@ -95,15 +199,11 @@ def fuse_rwkv7_into_wan_transformer(
     config: RWKVVideoConfig,
     freeze_non_rwkv: bool = False,
 ) -> Tuple[Any, RWKVStateBank, FusionSummary]:
-    """Perform surgical Attention -> SpatioTemporalRWKV7TimeMix fusion in-place on `transformer`.
+    """Perform surgical Attention -> Fused SpatioTemporalRWKV7TimeMix fusion in-place on `transformer`.
 
-    Args:
-        transformer: Loaded `WanTransformer3DModel` (or compatible block-list transformer)
-        config: `RWKVVideoConfig` controlling fusion_mode, scan topology, temporal mode, and kernel
-        freeze_non_rwkv: If True, freeze all original Wan weights and leave only fused RWKV blocks trainable
-
-    Returns:
-        (fused_transformer, state_bank, FusionSummary)
+    When `config.use_progressive_bridge=True`, wraps original `attn1` and `rwkv7` in
+    `ProgressiveAttentionRWKVBridge` so output starts at exact Wan 2.2 equivalence (`alpha=0`)
+    and Stage 1 alignment needs ZERO duplicate 28GB teacher transformer in VRAM.
     """
     blocks = getattr(transformer, "blocks", None)
     if blocks is None or len(blocks) == 0:
@@ -114,7 +214,7 @@ def fuse_rwkv7_into_wan_transformer(
     replaced_set = set(replaced)
     kept = [i for i in range(total_layers) if i not in replaced_set]
 
-    state_bank = RWKVStateBank()
+    context = RWKVForwardContext()
     warm_started = 0
 
     first_param = next(transformer.parameters(), None)
@@ -137,7 +237,7 @@ def fuse_rwkv7_into_wan_transformer(
             num_heads=num_heads,
             layer_idx=idx,
             config=config,
-            state_bank=state_bank,
+            context=context,
         )
         if target_device is not None or target_dtype is not None:
             rwkv_mod = rwkv_mod.to(device=target_device, dtype=target_dtype)
@@ -149,11 +249,24 @@ def fuse_rwkv7_into_wan_transformer(
             for p in rwkv_mod.parameters():
                 p.requires_grad_(True)
 
-        block.attn1 = rwkv_mod
+        if config.use_progressive_bridge:
+            bridge = _build_progressive_bridge(
+                teacher_attn=orig_attn,
+                rwkv_mod=rwkv_mod,
+                layer_idx=idx,
+                context=context,
+                initial_alpha=config.bridge_alpha,
+            )
+            if target_device is not None:
+                bridge = bridge.to(device=target_device)
+            block.attn1 = bridge
+        else:
+            block.attn1 = rwkv_mod
 
-    _install_grid_thw_hook(transformer, state_bank)
+    _install_transformer_hooks(transformer, context)
     transformer._rwkv_config = config
-    transformer._rwkv_state_bank = state_bank
+    transformer._rwkv_context = context
+    transformer._rwkv_state_bank = context.state_bank
 
     summary = inspect_fusion_summary(
         transformer=transformer,
@@ -162,7 +275,38 @@ def fuse_rwkv7_into_wan_transformer(
         kept=kept,
         warm_started=warm_started,
     )
-    return transformer, state_bank, summary
+    return transformer, context.state_bank, summary
+
+
+def set_bridge_alpha(transformer: Any, alpha: float) -> int:
+    """Update annealing blend factor `alpha` in [0.0, 1.0] across all ProgressiveAttentionRWKVBridge blocks."""
+    updated = 0
+    for block in getattr(transformer, "blocks", []):
+        attn1 = getattr(block, "attn1", None)
+        if getattr(attn1, "is_rwkv7_bridge", False):
+            attn1.set_alpha(alpha)
+            updated += 1
+    if hasattr(transformer, "_rwkv_config"):
+        transformer._rwkv_config.bridge_alpha = float(max(0.0, min(1.0, alpha)))
+    return updated
+
+
+def prune_attention_bridges(transformer: Any) -> int:
+    """Permanently remove frozen teacher Attention from all bridges after annealing reaches alpha=1.0."""
+    pruned = 0
+    for block in getattr(transformer, "blocks", []):
+        attn1 = getattr(block, "attn1", None)
+        if getattr(attn1, "is_rwkv7_bridge", False):
+            block.attn1 = attn1.rwkv
+            pruned += 1
+    if hasattr(transformer, "_rwkv_config"):
+        transformer._rwkv_config.use_progressive_bridge = False
+        transformer._rwkv_config.bridge_alpha = 1.0
+    return pruned
+
+
+def get_rwkv_context(transformer: Any) -> Optional[RWKVForwardContext]:
+    return getattr(transformer, "_rwkv_context", None)
 
 
 def inspect_fusion_summary(
@@ -175,20 +319,23 @@ def inspect_fusion_summary(
     blocks = getattr(transformer, "blocks", [])
     total_layers = len(blocks)
     if replaced is None:
-        replaced = [i for i, b in enumerate(blocks) if getattr(getattr(b, "attn1", None), "is_rwkv7_fused", False)]
+        replaced = [i for i, b in enumerate(blocks) if _get_rwkv_submodule(getattr(b, "attn1", None)) is not None]
     if kept is None:
         rset = set(replaced)
         kept = [i for i in range(total_layers) if i not in rset]
 
     total_params = sum(int(p.numel()) for p in transformer.parameters())
     trainable_params = sum(int(p.numel()) for p in transformer.parameters() if p.requires_grad)
-    rwkv_params = sum(
-        int(p.numel())
-        for i in replaced
-        for p in blocks[i].attn1.parameters()
-    )
+    rwkv_params = 0
+    for i in replaced:
+        rmod = _get_rwkv_submodule(blocks[i].attn1)
+        if rmod is not None:
+            rwkv_params += sum(int(p.numel()) for p in rmod.parameters())
+
     return FusionSummary(
         fusion_mode=config.fusion_mode.value,
+        use_progressive_bridge=config.use_progressive_bridge,
+        bridge_alpha=config.bridge_alpha,
         total_layers=total_layers,
         replaced_layers=replaced,
         kept_attention_layers=kept,
@@ -199,15 +346,16 @@ def inspect_fusion_summary(
     )
 
 
-def extract_fused_rwkv_state_dict(transformer: Any) -> Dict[str, Any]:
-    """Extract ONLY the fused RWKV-7 parameters (compact delta checkpoint)."""
+def extract_fused_rwkv_state_dict(transformer: Any, prefix: str = "") -> Dict[str, Any]:
+    """Extract ONLY the fused RWKV-7 parameters (works transparently for both bridged & pruned models)."""
     blocks = getattr(transformer, "blocks", [])
     delta: Dict[str, Any] = {}
+    pre = f"{prefix}." if prefix else ""
     for idx, block in enumerate(blocks):
-        attn1 = getattr(block, "attn1", None)
-        if getattr(attn1, "is_rwkv7_fused", False):
-            for name, tensor in attn1.state_dict().items():
-                delta[f"blocks.{idx}.attn1.{name}"] = tensor.detach().cpu()
+        rmod = _get_rwkv_submodule(getattr(block, "attn1", None))
+        if rmod is not None:
+            for name, tensor in rmod.state_dict().items():
+                delta[f"{pre}blocks.{idx}.attn1.{name}"] = tensor.detach().cpu()
     return delta
 
 
@@ -215,14 +363,20 @@ def save_fused_rwkv_weights(
     transformer: Any,
     config: RWKVVideoConfig,
     output_dir: Path | str,
+    transformer_2: Optional[Any] = None,
 ) -> Tuple[Path, Path]:
-    """Save compact RWKV-7 fused weights + config JSON into `output_dir`."""
+    """Save compact RWKV-7 fused weights (single or dual MoE transformers) + config JSON."""
     import torch
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     cfg_path = config.save_json(out / "rwkv_fusion_config.json")
-    delta = extract_fused_rwkv_state_dict(transformer)
+
+    if transformer_2 is not None:
+        delta = extract_fused_rwkv_state_dict(transformer, prefix="transformer")
+        delta.update(extract_fused_rwkv_state_dict(transformer_2, prefix="transformer_2"))
+    else:
+        delta = extract_fused_rwkv_state_dict(transformer, prefix="")
 
     try:
         from safetensors.torch import save_file  # type: ignore
@@ -235,12 +389,46 @@ def save_fused_rwkv_weights(
     return weights_path, cfg_path
 
 
+def _load_into_single_transformer(
+    transformer: Any,
+    sub_delta: Dict[str, Any],
+    strict: bool,
+) -> Tuple[int, List[str], List[str]]:
+    blocks = getattr(transformer, "blocks", [])
+    per_block: Dict[int, Dict[str, Any]] = {}
+    unexpected: List[str] = []
+    missing: List[str] = []
+    loaded = 0
+
+    for k, v in sub_delta.items():
+        parts = k.split(".", 3)
+        if len(parts) == 4 and parts[0] == "blocks" and parts[2] == "attn1":
+            per_block.setdefault(int(parts[1]), {})[parts[3]] = v
+        else:
+            unexpected.append(k)
+
+    for idx, sub_sd in per_block.items():
+        if idx < 0 or idx >= len(blocks):
+            unexpected.extend(f"blocks.{idx}.attn1.{sk}" for sk in sub_sd)
+            continue
+        rmod = _get_rwkv_submodule(getattr(blocks[idx], "attn1", None))
+        if rmod is None:
+            unexpected.extend(f"blocks.{idx}.attn1.{sk}" for sk in sub_sd)
+            continue
+        res = rmod.load_state_dict(sub_sd, strict=strict)
+        missing.extend(f"blocks.{idx}.attn1.{m}" for m in res.missing_keys)
+        unexpected.extend(f"blocks.{idx}.attn1.{u}" for u in res.unexpected_keys)
+        loaded += len(sub_sd)
+    return loaded, missing, unexpected
+
+
 def load_fused_rwkv_weights(
     transformer: Any,
     checkpoint_path: Path | str,
     strict: bool = True,
+    transformer_2: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Load a compact RWKV-7 delta checkpoint into an already-fused transformer."""
+    """Load a compact RWKV-7 delta checkpoint into single or dual fused transformers."""
     import torch
 
     ckpt = Path(checkpoint_path)
@@ -259,32 +447,24 @@ def load_fused_rwkv_weights(
     else:
         delta = torch.load(str(ckpt), map_location="cpu", weights_only=True)
 
-    missing_keys: List[str] = []
-    unexpected_keys: List[str] = []
-    loaded = 0
+    has_prefixed = any(k.startswith("transformer.") or k.startswith("transformer_2.") for k in delta)
+    if has_prefixed:
+        d1 = {k.removeprefix("transformer."): v for k, v in delta.items() if k.startswith("transformer.")}
+        d2 = {k.removeprefix("transformer_2."): v for k, v in delta.items() if k.startswith("transformer_2.")}
+    else:
+        d1 = delta
+        d2 = {}
 
-    blocks = getattr(transformer, "blocks", [])
-    per_block: Dict[int, Dict[str, Any]] = {}
-    for k, v in delta.items():
-        parts = k.split(".", 3)
-        if len(parts) == 4 and parts[0] == "blocks" and parts[2] == "attn1":
-            per_block.setdefault(int(parts[1]), {})[parts[3]] = v
-        else:
-            unexpected_keys.append(k)
-
-    for idx, sub_sd in per_block.items():
-        if idx < 0 or idx >= len(blocks):
-            unexpected_keys.extend(f"blocks.{idx}.attn1.{sk}" for sk in sub_sd)
-            continue
-        attn1 = blocks[idx].attn1
-        res = attn1.load_state_dict(sub_sd, strict=strict)
-        missing_keys.extend(f"blocks.{idx}.attn1.{m}" for m in res.missing_keys)
-        unexpected_keys.extend(f"blocks.{idx}.attn1.{u}" for u in res.unexpected_keys)
-        loaded += len(sub_sd)
+    loaded, missing, unexpected = _load_into_single_transformer(transformer, d1, strict=strict)
+    if transformer_2 is not None and d2:
+        l2, m2, u2 = _load_into_single_transformer(transformer_2, d2, strict=strict)
+        loaded += l2
+        missing.extend(f"transformer_2.{x}" for x in m2)
+        unexpected.extend(f"transformer_2.{x}" for x in u2)
 
     return {
         "checkpoint": str(ckpt),
         "loaded_tensors": loaded,
-        "missing_keys": missing_keys,
-        "unexpected_keys": unexpected_keys,
+        "missing_keys": missing,
+        "unexpected_keys": unexpected,
     }
