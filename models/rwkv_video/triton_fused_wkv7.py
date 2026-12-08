@@ -129,8 +129,8 @@ def _ensure_triton_kernels():
         N: tl.constexpr,
         BV: tl.constexpr,
     ):
-        pid_bh = tl.program_id(0)
-        pid_v = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
         b = pid_bh // H
         h = pid_bh % H
 
@@ -232,8 +232,8 @@ def _ensure_triton_kernels():
         BV: tl.constexpr,
     ):
         """Fused Bidirectional Spatial WKV7: loads scalar mix_raw on GPU (zero .item() host sync)."""
-        pid_bh = tl.program_id(0)
-        pid_v = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
         b = pid_bh // H
         h = pid_bh % H
 
@@ -364,8 +364,8 @@ def _ensure_triton_kernels():
         BV: tl.constexpr,
     ):
         """Fused Causal Temporal WKV7: loads scalar res_scale on GPU (zero .item() host sync)."""
-        pid_bh = tl.program_id(0)
-        pid_v = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
         b = pid_bh // H
         h = pid_bh % H
 
@@ -476,8 +476,8 @@ def _ensure_triton_kernels():
         Writes its partial `(N,)` reductions into per-vtile buffer slice `pid_v * stride_vt_b`,
         summed cleanly in PyTorch for 100% deterministic gradients (zero non-deterministic atomics).
         """
-        pid_bh = tl.program_id(0)
-        pid_v = tl.program_id(1)
+        pid_bh = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
         b = pid_bh // H
         h = pid_bh % H
 
@@ -587,7 +587,8 @@ def _ensure_triton_kernels():
                 tl.store(DB_ptr + po_part_j, dbt)
 
         if HAS_RK:
-            tl.store(DRK_ptr + (pid_v * (tl.num_programs(0) * N)) + pid_bh * N + offs_j, drk_acc)
+            n_prog0 = tl.num_programs(0).to(tl.int64)
+            tl.store(DRK_ptr + (pid_v * (n_prog0 * N)) + pid_bh * N + offs_j, drk_acc)
 
         if SAVE_DS0:
             ds0_base = DS0_ptr + b * stride_s0_b + h * stride_s0_h
