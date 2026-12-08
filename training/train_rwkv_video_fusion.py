@@ -187,6 +187,7 @@ def main() -> None:
     from models.rwkv_video.wan_surgery import (
         fuse_rwkv7_into_wan_transformer,
         get_rwkv_context,
+        inspect_fusion_summary,
         load_fused_rwkv_weights,
         prepare_wan_conditioning_step,
         prune_attention_bridges,
@@ -486,11 +487,17 @@ def main() -> None:
         raw_student = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
         if args.stage == "flow" and args.alpha_end >= 1.0:
             prune_attention_bridges(raw_student)
+        live_cfg = getattr(raw_student, "_rwkv_config", rwkv_cfg)
+        fusion_summary = inspect_fusion_summary(
+            raw_student,
+            live_cfg,
+            warm_started=fusion_summary.warm_started_layers,
+        )
         out_dir = Path(args.output_dir)
         expert_pref = args.target_expert if has_dual_moe else ""
         weights_path, cfg_path = save_fused_rwkv_weights(
             raw_student,
-            rwkv_cfg,
+            live_cfg,
             out_dir,
             expert_prefix=expert_pref,
             merge_existing=has_dual_moe,

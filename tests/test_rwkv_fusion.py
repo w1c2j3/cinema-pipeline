@@ -629,6 +629,22 @@ class RWKVFusionTestSuite(unittest.TestCase):
             seq_ck = grad_ckpt(blk, seq_ck, None, use_reentrant=False)
         seq_ck.sum().backward()
 
+        # 9) Verify `.eval()` mode preservation during surgery AND pruned bridge config persistence!
+        m_eval = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device).eval()
+        f_eval, _, _ = fuse_rwkv7_into_wan_transformer(m_eval, cfg_pool, freeze_non_rwkv=False)
+        for idx in cfg_pool.replaced_layer_indices(4):
+            self.assertFalse(f_eval.blocks[idx].attn1.training)
+            self.assertFalse(f_eval.blocks[idx].attn1.rwkv.training)
+
+        with tempfile.TemporaryDirectory() as tmp_p:
+            prune_attention_bridges(f_eval)
+            # Even when caller passes pre-pruning `cfg_pool` (use_progressive_bridge=True, bridge_alpha=0.5),
+            # `save_fused_rwkv_weights` MUST persist the live pruned state (`False`, `1.0`)!
+            _, saved_cfg_p = save_fused_rwkv_weights(f_eval, cfg_pool, tmp_p, expert_prefix="transformer_2")
+            loaded_cfg = RWKVVideoConfig.load_json(saved_cfg_p)
+            self.assertFalse(loaded_cfg.use_progressive_bridge)
+            self.assertEqual(loaded_cfg.bridge_alpha, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

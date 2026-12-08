@@ -97,6 +97,9 @@ class RWKVVideoBackend:
             if cfg_candidate.exists():
                 cfg = RWKVVideoConfig.load_json(cfg_candidate)
                 cfg.kernel_backend = self.config.kernel_backend
+                if cfg.bridge_alpha >= 1.0 - 1e-6:
+                    cfg.use_progressive_bridge = False
+                    cfg.bridge_alpha = 1.0
                 return cfg
         return build_default_rwkv_config(
             backend=self.config.backend,
@@ -169,6 +172,12 @@ class RWKVVideoBackend:
                     strict=False,
                     target_expert="transformer",
                 )
+
+        self.pipe.transformer.eval()
+        if transformer_2 is not None:
+            transformer_2.eval()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         if self.config.compile_model and hasattr(torch, "compile"):
             if "transformer" in fused_experts:

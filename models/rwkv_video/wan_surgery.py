@@ -378,6 +378,7 @@ def fuse_rwkv7_into_wan_transformer(
     first_param = next(transformer.parameters(), None)
     target_device = first_param.device if first_param is not None else None
     target_dtype = first_param.dtype if first_param is not None else None
+    was_training = bool(getattr(transformer, "training", True))
 
     if freeze_non_rwkv:
         for p in transformer.parameters():
@@ -412,6 +413,7 @@ def fuse_rwkv7_into_wan_transformer(
             for p in rwkv_mod.parameters():
                 p.requires_grad_(True)
 
+        rwkv_mod.train(was_training)
         if config.use_progressive_bridge:
             bridge = _build_progressive_bridge(
                 teacher_attn=orig_attn,
@@ -422,9 +424,11 @@ def fuse_rwkv7_into_wan_transformer(
             )
             if target_device is not None:
                 bridge = bridge.to(device=target_device)
+            bridge.train(was_training)
             block.attn1 = bridge
         else:
             block.attn1 = rwkv_mod
+            del orig_attn
 
     local_cfg = config.model_copy(deep=True)
     _install_transformer_hooks(transformer, context)
@@ -599,7 +603,23 @@ def save_fused_rwkv_weights(
                         delta[f"transformer.{k}"] = v
         delta.update(extract_fused_rwkv_state_dict(transformer, prefix=expert_prefix))
 
-    cfg_path = config.save_json(out / "rwkv_fusion_config.json")
+    cfg_to_save = config.model_copy(deep=True)
+    live_bridges = [
+        getattr(b, "attn1", None)
+        for m in (transformer, transformer_2)
+        if m is not None
+        for b in getattr(m, "blocks", [])
+        if getattr(getattr(b, "attn1", None), "is_rwkv7_bridge", False)
+    ]
+    if live_bridges:
+        live_alpha = float(getattr(live_bridges[0], "_alpha_val", cfg_to_save.bridge_alpha))
+        cfg_to_save.use_progressive_bridge = True
+        cfg_to_save.bridge_alpha = live_alpha
+    else:
+        cfg_to_save.use_progressive_bridge = False
+        cfg_to_save.bridge_alpha = 1.0
+
+    cfg_path = cfg_to_save.save_json(out / "rwkv_fusion_config.json")
 
     try:
         from safetensors.torch import save_file  # type: ignore

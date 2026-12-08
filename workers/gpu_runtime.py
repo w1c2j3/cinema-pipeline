@@ -549,6 +549,18 @@ def _wan_motion_prompt(shot: Shot, style_desc: str) -> str:
     )
 
 
+def _compute_keyframe_hash(
+    shot: Shot,
+    stage: RenderStage,
+    image_model_id: str,
+) -> str:
+    payload = {
+        "shot_hash": shot.content_hash(stage_override=stage),
+        "image_model_id": image_model_id,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:20]
+
+
 def _compute_gpu_render_hash(
     shot: Shot,
     stage: RenderStage,
@@ -695,32 +707,39 @@ def _render_worker_impl(
     wan_cfg = 3.5 if wan_fps == 16 else 5.0
     use_ipc = bool(socket_path and Path(socket_path).exists())
 
-    # Load keyframe pipeline ONCE per resident worker process (serves Phase 0A + Phase 0B + Phase 1!)
+    # Load keyframe pipeline lazily ONLY if at least one plate or shot keyframe needs synthesis!
+    need_img_pipe = bool(
+        my_scene_tasks
+        or my_char_tasks
+        or any(not bool(sd.get("_reuse_existing_keyframe", False)) for sd in shot_dicts)
+    )
     t_load0 = time.perf_counter()
     loaded_loras: set[str] = set()
-    if img_kind == "flux_kontext":
-        img_pipe = load_flux_kontext_pipeline(image_model_id, device=device, dtype=dtype)
-        img_pipe.set_progress_bar_config(disable=True)
-    else:
-        img_pipe = load_sdxl_pipeline(
-            image_model_id,
-            device=device,
-            dtype=dtype,
-            init_from_config=init_from_config,
-        )
-        img_pipe.set_progress_bar_config(disable=True)
-        for lp in lora_paths:
-            p = Path(lp)
-            if p.exists():
-                adapter_name = p.stem
-                img_pipe.load_lora_weights(str(p.parent), weight_name=p.name, adapter_name=adapter_name)
-                loaded_loras.add(adapter_name)
+    img_pipe: Any = None
+    if need_img_pipe:
+        if img_kind == "flux_kontext":
+            img_pipe = load_flux_kontext_pipeline(image_model_id, device=device, dtype=dtype)
+            img_pipe.set_progress_bar_config(disable=True)
+        else:
+            img_pipe = load_sdxl_pipeline(
+                image_model_id,
+                device=device,
+                dtype=dtype,
+                init_from_config=init_from_config,
+            )
+            img_pipe.set_progress_bar_config(disable=True)
+            for lp in lora_paths:
+                p = Path(lp)
+                if p.exists():
+                    adapter_name = p.stem
+                    img_pipe.load_lora_weights(str(p.parent), weight_name=p.name, adapter_name=adapter_name)
+                    loaded_loras.add(adapter_name)
     load_sec = time.perf_counter() - t_load0
 
     t_work0 = time.perf_counter()
 
     # Phase 0A & 0B inside the resident worker pool (zero extra process spawns / model reloads!)
-    if img_kind == "flux_kontext":
+    if img_kind == "flux_kontext" and img_pipe is not None:
         with torch.inference_mode():
             for idx, task in enumerate(my_scene_tasks):
                 gen = torch.Generator(device=device).manual_seed(9100 + gpu_id * 17 + idx)
@@ -819,7 +838,7 @@ def _render_worker_impl(
                     precision=PrecisionKind.BF16,
                 )
 
-            if loaded_loras:
+            if loaded_loras and img_pipe is not None:
                 active_loras = [lid for lid in shot.render_policy.lora_ids if lid in loaded_loras]
                 if active_loras:
                     img_pipe.enable_lora()
@@ -853,8 +872,68 @@ def _render_worker_impl(
                 effective_video_backend=eff_vb_kind.value,
                 rwkv_checkpoint=rwkv_checkpoint,
             )
+            kf_hash = _compute_keyframe_hash(shot=shot, stage=stage, image_model_id=image_model_id)
+            existing_kf_png = stage_dir / f"{shot.shot_id}_keyframe.png"
+            can_reuse_kf = (
+                bool(sdict.get("_reuse_existing_keyframe", False))
+                and not use_ipc
+                and existing_kf_png.exists()
+            )
 
-            for attempt in range(1, max_attempts + 1):
+            if can_reuse_kf:
+                kf_cached = Image.open(existing_kf_png).convert("RGB")
+                if kf_cached.size != (kf_w, kf_h):
+                    kf_cached = kf_cached.resize((kf_w, kf_h), Image.Resampling.LANCZOS)
+                    kf_cached.save(existing_kf_png)
+                rgb_bytes = kf_cached.tobytes()
+                qc_rep = evaluate_shot_qc(
+                    shot=shot,
+                    rgb_bytes=rgb_bytes,
+                    width=kf_w,
+                    height=kf_h,
+                    registry=sb.asset_registry,
+                    attempt=1,
+                )
+                if qc_rep.passed:
+                    best_job = {
+                        "shot_id": shot.shot_id,
+                        "stage": stage.value,
+                        "logical_device_id": gpu_id,
+                        "model_id": (
+                            f"{eff_vb_kind.value}:{video_model_id}"
+                            if stage == RenderStage.FINAL
+                            else image_model_id
+                        ),
+                        "effective_precision": "bf16",
+                        "cache_hit": False,
+                        "attempts": 0,
+                        "qc_report": qc_rep.model_dump(mode="json"),
+                        "needs_human_review": False,
+                        "artifact_path": str(existing_kf_png),
+                        "render_hash": r_hash,
+                        "keyframe_hash": kf_hash,
+                        "elapsed_ms": 0,
+                    }
+                    best_qc_passed = True
+                    best_kf_png = existing_kf_png
+                    best_kf_bytes = rgb_bytes
+                    best_art_path = str(existing_kf_png)
+                else:
+                    can_reuse_kf = False
+
+            if not can_reuse_kf and img_pipe is None:
+                if img_kind == "flux_kontext":
+                    img_pipe = load_flux_kontext_pipeline(image_model_id, device=device, dtype=dtype)
+                else:
+                    img_pipe = load_sdxl_pipeline(
+                        image_model_id,
+                        device=device,
+                        dtype=dtype,
+                        init_from_config=init_from_config,
+                    )
+                img_pipe.set_progress_bar_config(disable=True)
+
+            for attempt in range(1, (0 if can_reuse_kf else max_attempts) + 1):
                 t_shot0 = time.perf_counter()
                 gen = torch.Generator(device=device).manual_seed(seed)
                 if img_kind == "flux_kontext":
@@ -1010,6 +1089,7 @@ def _render_worker_impl(
                     "needs_human_review": not qc_rep.passed,
                     "artifact_path": artifact_out_path,
                     "render_hash": r_hash,
+                    "keyframe_hash": kf_hash,
                     "elapsed_ms": elapsed_ms,
                 }
                 if best_job is None or qc_rep.score >= best_job["qc_report"]["score"]:
@@ -1043,23 +1123,26 @@ def _render_worker_impl(
                     }
                 )
 
+    video_gen_sec = 0.0
     if stage == RenderStage.FINAL and pending_video:
         # 96GB VRAM Guard: Dual-Expert Wan2.2-I2V-A14B (~69GB) + FLUX.1-Kontext (~34GB) = ~103GB > 96GB!
         # Automatically evict `img_pipe` if remaining free VRAM cannot safely fit the video pipeline.
-        need_vram_gb = 74.0 if wan_fps == 16 else 26.0
-        free_vram_gb = 0.0
-        try:
-            free_vram_gb = torch.cuda.mem_get_info(device)[0] / (1024.0 ** 3)
-        except Exception:
-            pass
-        if (not keep_image_model_resident) or (free_vram_gb < need_vram_gb):
-            if keep_image_model_resident and free_vram_gb < need_vram_gb:
-                print(
-                    f"[INFO] GPU {gpu_id} auto-evicting keyframe model before 14B video stage "
-                    f"(free_vram={free_vram_gb:.1f}GB < required={need_vram_gb:.1f}GB)."
-                )
-            del img_pipe
-            torch.cuda.empty_cache()
+        if img_pipe is not None:
+            need_vram_gb = 74.0 if wan_fps == 16 else 26.0
+            free_vram_gb = 0.0
+            try:
+                free_vram_gb = torch.cuda.mem_get_info(device)[0] / (1024.0 ** 3)
+            except Exception:
+                pass
+            if (not keep_image_model_resident) or (free_vram_gb < need_vram_gb):
+                if keep_image_model_resident and free_vram_gb < need_vram_gb:
+                    print(
+                        f"[INFO] GPU {gpu_id} auto-evicting keyframe model before 14B video stage "
+                        f"(free_vram={free_vram_gb:.1f}GB < required={need_vram_gb:.1f}GB)."
+                    )
+                del img_pipe
+                img_pipe = None
+                torch.cuda.empty_cache()
 
         # Lazy cache of loaded VideoGeneratorBackend(s) on this worker (supports per-shot routing if mixed)
         loaded_engines: Dict[VideoBackendKind, VideoGeneratorBackend] = {}
@@ -1098,6 +1181,7 @@ def _render_worker_impl(
         has_any_chain = any(item["shot"].chain_from_prev for item in pending_video)
 
         idx_ptr = 0
+        t_vid_loop0 = time.perf_counter()
         while idx_ptr < len(pending_video):
             item0 = pending_video[idx_ptr]
             vb0: VideoBackendKind = item0["video_backend_kind"]
@@ -1207,6 +1291,8 @@ def _render_worker_impl(
                 total_video_frames += vres.num_frames
                 idx_ptr += 1
 
+        torch.cuda.synchronize(device)
+        video_gen_sec = max(0.0, (time.perf_counter() - t_vid_loop0))
         for eng in loaded_engines.values():
             eng.unload()
 
@@ -1218,6 +1304,7 @@ def _render_worker_impl(
             "gpu_id": gpu_id,
             "load_sec": round(load_sec, 2),
             "work_sec": round(work_sec, 2),
+            "video_gen_sec": round(video_gen_sec, 2),
             "peak_vram_mb": round(peak_vram_mb, 1),
             "video_frames": total_video_frames,
             "video_backend": video_backend_str,
@@ -1266,6 +1353,7 @@ def render_storyboard_4gpu(
 
     flat_results: Dict[str, RenderJobResult] = {}
     shots_to_render: List[Shot] = []
+    reuse_kf_ids: set[str] = set()
     cache_hits = 0
 
     for shot in storyboard.shots:
@@ -1278,7 +1366,19 @@ def render_storyboard_4gpu(
             effective_video_backend=eff_vb,
             rwkv_checkpoint=rwkv_checkpoint,
         )
+        expected_kf_hash = _compute_keyframe_hash(shot=shot, stage=stage, image_model_id=image_model_id)
         cached_entry = cache_index.get(shot.shot_id)
+        if (
+            stage == RenderStage.FINAL
+            and (stage_dir / f"{shot.shot_id}_keyframe.png").exists()
+            and cached_entry is not None
+            and not cached_entry.get("needs_human_review", False)
+            and (
+                cached_entry.get("keyframe_hash") == expected_kf_hash
+                or "keyframe_hash" not in cached_entry
+            )
+        ):
+            reuse_kf_ids.add(shot.shot_id)
         can_try_cache = (only_shot_ids is not None and shot.shot_id not in only_shot_ids) or (
             only_shot_ids is None and cached_entry is not None
         )
@@ -1340,10 +1440,11 @@ def render_storyboard_4gpu(
         char_tasks: List[Dict[str, Any]] = []
         scene_plate_paths: Dict[str, str] = {}
         char_plate_paths: Dict[str, str] = {}
-        if img_kind == "flux_kontext":
+        shots_needing_kf = [s for s in shots_to_render if s.shot_id not in reuse_kf_ids]
+        if img_kind == "flux_kontext" and shots_needing_kf:
             scene_tasks, char_tasks, scene_plate_paths, char_plate_paths = _plan_flux_plates(
                 storyboard=storyboard,
-                shots_to_render=shots_to_render,
+                shots_to_render=shots_needing_kf,
                 stage_dir=stage_dir,
             )
 
@@ -1351,12 +1452,18 @@ def render_storyboard_4gpu(
         chosen_gpus = active_gpu_ids[:eff_gpus]
         ctx = mp.get_context("spawn")
         q: mp.Queue = ctx.Queue()
-        plate_barrier = ctx.Barrier(eff_gpus) if (img_kind == "flux_kontext" and eff_gpus > 1) else None
+        plate_barrier = (
+            ctx.Barrier(eff_gpus)
+            if (img_kind == "flux_kontext" and shots_needing_kf and eff_gpus > 1)
+            else None
+        )
 
         shot_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
         for gi, grp in enumerate(chain_groups):
             for s in grp:
-                shot_shards[gi % eff_gpus].append(s.model_dump(mode="json"))
+                sd = s.model_dump(mode="json")
+                sd["_reuse_existing_keyframe"] = s.shot_id in reuse_kf_ids
+                shot_shards[gi % eff_gpus].append(sd)
 
         scene_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
         for si, st in enumerate(scene_tasks):
@@ -1418,10 +1525,12 @@ def render_storyboard_4gpu(
             total_video_frames += ws["video_frames"]
             for r in ws["results"]:
                 r_copy = dict(r)
+                kf_h_saved = r_copy.pop("keyframe_hash", None)
                 r_copy["qc_report"] = QCReport.model_validate(r["qc_report"])
                 flat_results[r["shot_id"]] = RenderJobResult(**r_copy)
                 cache_index[r["shot_id"]] = {
                     "render_hash": r["render_hash"],
+                    "keyframe_hash": kf_h_saved or "",
                     "logical_device_id": r["logical_device_id"],
                     "effective_precision": r["effective_precision"],
                     "artifact_path": r["artifact_path"],
@@ -1444,6 +1553,7 @@ def render_storyboard_4gpu(
         needs_human_review_count=sum(1 for r in ordered if r.needs_human_review),
         results=ordered,
     )
+    max_vid_sec = max((float(ws.get("video_gen_sec", 0.0)) for ws in worker_stats), default=0.0)
     perf = {
         "stage": stage.value,
         "backend": "rocm_bf16" if is_rocm else "cuda_bf16",
@@ -1452,10 +1562,14 @@ def render_storyboard_4gpu(
         "num_gpus": len(active_gpu_ids),
         "gpu_ids": active_gpu_ids,
         "wall_sec": round(wall_sec, 2),
+        "video_gen_sec": round(max_vid_sec, 2),
         "total_shots": len(ordered),
         "total_video_frames": total_video_frames,
         "video_fps_throughput": round(total_video_frames / max(1e-6, wall_sec), 3)
         if total_video_frames
+        else 0.0,
+        "pure_video_fps": round(total_video_frames / max(1e-6, max_vid_sec), 3)
+        if (total_video_frames and max_vid_sec > 0.0)
         else 0.0,
         "worker_stats": sorted(
             [{k: v for k, v in ws.items() if k != "results"} for ws in worker_stats],
