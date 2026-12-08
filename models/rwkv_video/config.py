@@ -87,22 +87,28 @@ class RWKVVideoConfig(BaseModel):
         description="Expose constant-size FP32 WKV7 temporal state for drift-free multi-chunk streaming.",
     )
     temporal_grid_max_h: int = Field(
-        default=64,
+        default=256,
         ge=1,
-        le=256,
-        description="Optional explicit cap on pooled spatial height for Temporal WKV7 state.",
+        le=512,
+        description="Optional explicit cap on pooled spatial height for Temporal WKV7 state (256 = 100% unpooled at 480p/720p/1080p).",
     )
     temporal_grid_max_w: int = Field(
-        default=64,
+        default=256,
         ge=1,
-        le=256,
-        description="Optional explicit cap on pooled spatial width for Temporal WKV7 state.",
+        le=512,
+        description="Optional explicit cap on pooled spatial width for Temporal WKV7 state (256 = 100% unpooled at 480p/720p/1080p).",
     )
     temporal_max_state_mb_per_layer: float = Field(
-        default=256.0,
+        default=16384.0,
         ge=1.0,
-        le=4096.0,
-        description="Auto-pools Temporal WKV7 spatial grid only when per-layer FP32 state exceeds this MB budget (keeps 5B 480p unpooled zero-copy while capping 14B 720p from 8.8GB/layer -> <=256MB/layer).",
+        le=65536.0,
+        description="Keep Temporal WKV7 100% unpooled at native patch resolution up to this per-layer budget (avoids coarse spatial blurring on moving faces/hands).",
+    )
+    state_pass_scale: float = Field(
+        default=0.30,
+        ge=0.0,
+        le=1.0,
+        description="Base strength of cross-segment clean t=0 temporal state prior, modulated by (1 - sigma)^2 during denoising.",
     )
     offload_state_to_cpu: bool = Field(
         default=True,

@@ -83,6 +83,7 @@ class RWKVVideoBackend:
         self.fusion_summary: Optional[FusionSummary] = None
         self.fusion_summary_2: Optional[FusionSummary] = None
         self.ckpt_report: Optional[Dict[str, Any]] = None
+        self._prompt_emb_cache: Dict[str, Any] = {}
 
     def _resolve_rwkv_config(self) -> RWKVVideoConfig:
         if self.config.rwkv_config is not None:
@@ -262,14 +263,20 @@ class RWKVVideoBackend:
                 cond_lat = cond_lat.to(dtype=self.dtype)
                 first_lat = first_lat.to(dtype=self.dtype)
 
-                tok = self.pipe.tokenizer(
-                    prompt,
-                    padding="max_length",
-                    max_length=512,
-                    truncation=True,
-                    return_tensors="pt",
-                ).to(self.device)
-                emb = self.pipe.text_encoder(tok.input_ids, tok.attention_mask)[0].to(dtype=self.dtype)
+                if prompt in self._prompt_emb_cache:
+                    emb = self._prompt_emb_cache[prompt]
+                else:
+                    tok = self.pipe.tokenizer(
+                        prompt,
+                        padding="max_length",
+                        max_length=512,
+                        truncation=True,
+                        return_tensors="pt",
+                    ).to(self.device)
+                    emb = self.pipe.text_encoder(tok.input_ids, tok.attention_mask)[0].to(dtype=self.dtype)
+                    if len(self._prompt_emb_cache) >= 16:
+                        self._prompt_emb_cache.clear()
+                    self._prompt_emb_cache[prompt] = emb
                 t_zero = torch.zeros((1,), device=self.device, dtype=self.dtype)
                 expand_timesteps = bool(getattr(getattr(self.pipe, "config", None), "expand_timesteps", False))
 
@@ -347,19 +354,20 @@ class RWKVVideoBackend:
         self._apply_prev_state(req.prev_state)
         self._set_context_flags(read_state=want_state, capture_state=False)
 
-        # Overlap 5 pixel frames (= 1 full 4x 3D-VAE latent step + 1 anchor frame) across multi-segment clips
-        # so 3D-VAE temporal boundaries crossfade smoothly and clean state advancement never double-counts frames!
-        seg_overlap = 5
-        assembled = None
+        # Clean 1-frame exact I2V anchor seam (matching Wan22VideoBackend, zero 5-frame pose double-exposure!)
+        # paired with sliding 1-chunk (tail 17-frame = 5 latent frames) noise-gated `(1 - sigma)^2` RWKV State Passing!
+        state_tail_frames = 17
+        chunks = []
         collected = 0
         curr_img = req.start_image
         seg_idx = 0
         state_ok_count = 0
+        state_pass_calls = 0
         state_errors: List[str] = []
 
         while collected < req.target_frames:
             remaining = req.target_frames - collected
-            raw_need = remaining if seg_idx == 0 else (remaining + seg_overlap)
+            raw_need = remaining if seg_idx == 0 else (remaining + 1)
             seg_frames = snap_4k_plus_1_frames(raw_need, min_frames=25, max_frames=req.max_seg_frames)
             vgen = torch.Generator(device=self.device).manual_seed(req.seed + 7 + seg_idx * 13)
 
@@ -376,46 +384,34 @@ class RWKVVideoBackend:
             ).frames[0]
 
             seg_arr = _to_uint8_frames(vid_out)
-            if seg_idx == 0:
-                new_len = int(seg_arr.shape[0])
-            else:
-                eff_ov = min(seg_overlap, assembled.shape[0], max(1, seg_arr.shape[0] - 1))  # type: ignore[union-attr]
-                new_len = int(seg_arr.shape[0]) - eff_ov
-
-            will_continue = (collected + new_len) < req.target_frames
+            net_seg = seg_arr[1:] if (seg_idx > 0 and seg_arr.shape[0] > 1) else seg_arr
+            will_continue = (collected + int(net_seg.shape[0])) < req.target_frames
 
             if want_state:
-                # If another segment follows, advance state ONLY up to the non-overlapping prefix
-                # (`seg_arr[:- (seg_overlap - 1)]`, which is still `4*(k-1) + 1` frames!) so the
-                # anchor/overlap window re-fed into segment k+1 is never double-counted in WKV7 state!
-                if will_continue and seg_arr.shape[0] > seg_overlap + 4:
-                    state_frames = seg_arr[: -(seg_overlap - 1)]
-                else:
-                    state_frames = seg_arr
+                # Sliding 1-window causal state horizon: reset before extracting the latest 17 clean frames
+                # (`4*4 + 1` = 5 latent frames) so state norms remain strictly stationary across 4..100 segments!
+                self.reset_state()
+                tail_start = max(0, int(seg_arr.shape[0]) - state_tail_frames)
+                state_frames = seg_arr[tail_start:]
+                state_pass_calls += 1
                 ok, err = self._extract_clean_state(state_frames, req.prompt)
                 if ok:
                     state_ok_count += 1
                 elif err:
                     state_errors.append(err)
 
-            if assembled is None:
-                assembled = seg_arr
-            else:
-                eff_ov = min(seg_overlap, assembled.shape[0], max(1, seg_arr.shape[0] - 1))
-                assembled = _blend_overlap_chunks(assembled, seg_arr, overlap=eff_ov)
-
-            collected = int(assembled.shape[0])
+            chunks.append(net_seg)
+            collected += int(net_seg.shape[0])
             if will_continue:
-                # Anchor next segment at `assembled[-seg_overlap]` so `seg_arr[:seg_overlap]` aligns with `assembled[-seg_overlap:]`!
-                anchor_idx = max(0, assembled.shape[0] - seg_overlap)
-                curr_img = Image.fromarray(assembled[anchor_idx])
+                curr_img = Image.fromarray(seg_arr[-1])
             seg_idx += 1
 
-        assert assembled is not None
-        full_arr = assembled[: req.target_frames]
+        import numpy as np
+
+        full_arr = np.concatenate(chunks, axis=0)[: req.target_frames]
         nf, last_frame_pil = _write_mp4_clip(full_arr, req.out_path, self.native_fps, req.target_frames)
 
-        actually_used_state = bool(want_state and state_ok_count == seg_idx and not state_errors)
+        actually_used_state = bool(want_state and state_pass_calls > 0 and state_ok_count == state_pass_calls and not state_errors)
         offload_cpu = bool(self.rwkv_config.offload_state_to_cpu)
         next_state: Optional[Any] = None
         if actually_used_state:
@@ -436,7 +432,8 @@ class RWKVVideoBackend:
         meta: Dict[str, Any] = {
             "fusion_mode": self.rwkv_config.fusion_mode.value,
             "clean_t0_state_extraction": actually_used_state,
-            "segment_overlap_frames": seg_overlap if seg_idx > 1 else 0,
+            "segment_overlap_frames": 1 if seg_idx > 1 else 0,
+            "state_pass_scale": self.rwkv_config.state_pass_scale,
             "state_vram_mb": round(state_mb, 2),
         }
         if state_errors:
@@ -464,6 +461,7 @@ class RWKVVideoBackend:
             self.context_2.state_bank.reset()
 
     def unload(self) -> None:
+        self._prompt_emb_cache.clear()
         self.reset_state()
         if self.pipe is not None:
             del self.pipe

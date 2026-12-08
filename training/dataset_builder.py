@@ -151,6 +151,17 @@ def export_rwkv_datalake_manifest(
 
     by_shot = {s.shot_id: s for s in storyboard.shots}
     cue_by_id = {c.cue_id: c for c in storyboard.audio_timeline.dialogue_cues}
+    style_obj = storyboard.asset_registry.styles.get(storyboard.project_meta.style_asset_id)
+    style_prefix = getattr(style_obj, "base_prompt_prefix", "") if style_obj else ""
+    style_desc = (
+        style_prefix.strip()
+        if style_prefix.strip()
+        else "cinematic stylized 3D anime cutscene render, lineless PBR shaders, coherent lighting"
+    )
+    video_neg = (
+        "blinding light, flashing, exposure flicker, lens flare, glowing particles, sparks, "
+        "morphing, distorted face, static frozen image, slideshow, watermark, blurry"
+    )
     rows: List[str] = []
 
     for res in run_summary.results:
@@ -166,6 +177,14 @@ def export_rwkv_datalake_manifest(
                     dialogue_texts.append(cue_by_id[cid].text)
         artifact = Path(res.artifact_path)
         keyframe_png = artifact.parent / f"{shot.shot_id}_keyframe.png"
+        if shot.motion_prompt and shot.motion_prompt.strip():
+            vid_prompt = f"{shot.motion_prompt.strip()}, consistent lighting, steady exposure, no flicker, no glare"
+        else:
+            vid_prompt = (
+                f"{style_desc}, {shot.camera.movement} camera motion, "
+                "natural subtle character movement and blinking, consistent lighting, "
+                "steady exposure, no flicker, no glare"
+            )
         record = {
             "project_id": storyboard.project_meta.project_id,
             "shot_id": shot.shot_id,
@@ -173,7 +192,10 @@ def export_rwkv_datalake_manifest(
             "shot_type": shot.shot_type.value,
             "scene_asset_id": shot.scene_asset_id,
             "prompt": shot.prompt,
+            "motion_prompt": shot.motion_prompt,
+            "video_prompt": vid_prompt,
             "negative_prompt": shot.negative_prompt,
+            "video_negative_prompt": video_neg,
             "camera": shot.camera.model_dump(mode="json"),
             "actor_ids": [a.character_id for a in shot.actors],
             "dialogue_text": " ".join(dialogue_texts) if dialogue_texts else None,

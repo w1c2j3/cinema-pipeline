@@ -324,6 +324,11 @@ def _install_transformer_hooks(transformer: Any, context: RWKVForwardContext) ->
             active_ctx = getattr(mod, "_rwkv_context", context)
             active_ctx.begin_forward()
             hs = args[0] if args else kwargs.get("hidden_states")
+            ts = args[1] if len(args) > 1 else kwargs.get("timestep")
+            if ts is not None and hasattr(ts, "float"):
+                active_ctx.current_sigma = (ts.detach().float().mean() / 1000.0).clamp(0.0, 1.0)
+            else:
+                active_ctx.current_sigma = None
             if hasattr(hs, "ndim") and hs.ndim == 5:
                 thw = (
                     max(1, int(hs.shape[2]) // p_t),

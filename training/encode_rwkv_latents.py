@@ -28,6 +28,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+_DEFAULT_VIDEO_NEG = (
+    "blinding light, flashing, exposure flicker, lens flare, glowing particles, sparks, "
+    "morphing, distorted face, static frozen image, slideshow, watermark, blurry"
+)
+
+
 def load_manifest_rows(manifest_path: Path | str) -> List[Dict[str, Any]]:
     """Parse either `rwkv_datalake/manifest.jsonl` or `wan22_dataset/train.jsonl`."""
     rows: List[Dict[str, Any]] = []
@@ -39,11 +45,14 @@ def load_manifest_rows(manifest_path: Path | str) -> List[Dict[str, Any]]:
             continue
         clip = rec.get("clip_path") or rec.get("video")
         if clip:
+            vid_prompt = rec.get("video_prompt") or rec.get("motion_prompt") or rec.get("prompt", "")
+            vid_neg = rec.get("video_negative_prompt") or _DEFAULT_VIDEO_NEG
             rows.append(
                 {
                     "shot_id": rec.get("shot_id") or Path(clip).stem,
                     "clip_path": clip,
-                    "prompt": rec.get("prompt", ""),
+                    "prompt": vid_prompt,
+                    "negative_prompt": vid_neg,
                     "fps": int(rec.get("fps", 24)),
                     "qc_score": float(rec.get("qc_score", 1.0)),
                 }
@@ -51,30 +60,44 @@ def load_manifest_rows(manifest_path: Path | str) -> List[Dict[str, Any]]:
     return rows
 
 
-def _read_bounded_frames(clip_path: Path, max_frames: int):
-    """Stream at most `max_frames` frames from disk without decoding entire long videos into RAM."""
+def _read_video_windows(clip_path: Path, window_frames: int, stride_frames: int = 0, max_windows: int = 8):
+    """Stream one or multiple `window_frames` windows across the full clip so active motion is fully covered."""
     import imageio.v3 as iio
     import numpy as np
 
+    max_read = window_frames if stride_frames <= 0 else (window_frames + stride_frames * max(1, max_windows))
     frames_list = []
     try:
         for frame in iio.imiter(str(clip_path)):
             frames_list.append(np.asarray(frame)[..., :3])
-            if len(frames_list) >= max_frames:
+            if len(frames_list) >= max_read:
                 break
     except Exception:
         raw = iio.imread(str(clip_path))
         arr = np.asarray(raw)
         if arr.ndim == 3:
             arr = arr[None, ...]
-        frames_list = [arr[i, ..., :3] for i in range(min(len(arr), max_frames))]
+        frames_list = [arr[i, ..., :3] for i in range(min(len(arr), max_read))]
 
     if not frames_list:
-        return None
-    if len(frames_list) < max_frames:
-        last = frames_list[-1]
-        frames_list.extend([last] * (max_frames - len(frames_list)))
-    return np.stack(frames_list[:max_frames], axis=0)
+        return []
+    total = len(frames_list)
+    if total <= window_frames or stride_frames <= 0:
+        padded = list(frames_list[:window_frames])
+        if len(padded) < window_frames:
+            padded.extend([padded[-1]] * (window_frames - len(padded)))
+        return [(0, np.stack(padded, axis=0))]
+
+    windows = []
+    starts = list(range(0, max(1, total - window_frames + 1), stride_frames))
+    if starts[-1] + window_frames < total and len(starts) < max_windows:
+        starts.append(max(0, total - window_frames))
+    for s_idx in starts[:max_windows]:
+        chunk = list(frames_list[s_idx : s_idx + window_frames])
+        if len(chunk) < window_frames:
+            chunk.extend([chunk[-1]] * (window_frames - len(chunk)))
+        windows.append((s_idx, np.stack(chunk, axis=0)))
+    return windows
 
 
 def _resize_preserve_aspect_center_crop(frames_tchw, target_h: int, target_w: int):
@@ -118,6 +141,10 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--max-frames", type=int, default=49)
+    parser.add_argument("--stride-frames", type=int, default=0, help="If >0, slice sliding windows across full clip")
+    parser.add_argument("--max-windows-per-clip", type=int, default=6)
+    parser.add_argument("--tag", default="", help="Optional suffix tag for shard filenames (e.g. '480p' or '720p')")
+    parser.add_argument("--append-manifest", action="store_true", help="Append shards to existing latents_manifest.jsonl")
     parser.add_argument("--min-qc-score", type=float, default=0.70)
     parser.add_argument("--init-from-config", action="store_true")
     args = parser.parse_args()
@@ -177,20 +204,22 @@ def main() -> None:
     shard_records: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
 
+    neg_cache: Dict[str, Any] = {}
+    tag_suf = f"_{args.tag.strip()}" if args.tag.strip() else ""
+
     with torch.inference_mode():
         for idx, row in enumerate(my_rows):
             clip_p = Path(row["clip_path"])
             if not clip_p.exists():
                 continue
-            frames = _read_bounded_frames(clip_p, target_frames)
-            if frames is None:
+            windows = _read_video_windows(
+                clip_p,
+                window_frames=target_frames,
+                stride_frames=args.stride_frames,
+                max_windows=args.max_windows_per_clip,
+            )
+            if not windows:
                 continue
-
-            arr = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 127.5 - 1.0
-            arr = _resize_preserve_aspect_center_crop(arr, args.height, args.width)
-            vid = arr.permute(1, 0, 2, 3).unsqueeze(0).to(device=device, dtype=torch.float32)
-
-            lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
 
             tok = tokenizer(
                 row["prompt"],
@@ -199,48 +228,91 @@ def main() -> None:
                 truncation=True,
                 return_tensors="pt",
             ).to(device)
-            emb = text_encoder(tok.input_ids, tok.attention_mask)[0]
+            emb_cpu = text_encoder(tok.input_ids, tok.attention_mask)[0].squeeze(0).to(dtype=dtype).cpu()
 
-            img_emb_cpu = None
-            if image_encoder is not None and image_processor is not None:
-                first_rgb_u8 = ((arr[0].permute(1, 2, 0).clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).cpu().numpy()
-                pil_first = Image.fromarray(first_rgb_u8)
-                clip_in = image_processor(images=pil_first, return_tensors="pt").to(device=device, dtype=dtype)
-                clip_out = image_encoder(**clip_in, output_hidden_states=True)
-                img_feat = (
-                    clip_out.hidden_states[-2]
-                    if getattr(clip_out, "hidden_states", None)
-                    else clip_out[0]
-                )
-                img_emb_cpu = img_feat.squeeze(0).to(dtype=dtype).cpu()
+            neg_text = row.get("negative_prompt") or _DEFAULT_VIDEO_NEG
+            if neg_text not in neg_cache:
+                ntok = tokenizer(
+                    neg_text,
+                    padding="max_length",
+                    max_length=512,
+                    truncation=True,
+                    return_tensors="pt",
+                ).to(device)
+                neg_cache[neg_text] = text_encoder(ntok.input_ids, ntok.attention_mask)[0].squeeze(0).to(dtype=dtype).cpu()
+            neg_emb_cpu = neg_cache[neg_text]
 
-            shard_payload: Dict[str, Any] = {
-                "latent": lat.squeeze(0).to(dtype=dtype).cpu(),
-                "cond_latent": cond_lat.squeeze(0).to(dtype=dtype).cpu(),
-                "first_frame_latent": first_lat.squeeze(0).to(dtype=dtype).cpu(),
-                "prompt_embeds": emb.squeeze(0).to(dtype=dtype).cpu(),
-                "meta": {
-                    "shot_id": row["shot_id"],
-                    "prompt": row["prompt"],
-                    "width": args.width,
-                    "height": args.height,
-                    "num_frames": target_frames,
-                },
-            }
-            if img_emb_cpu is not None:
-                shard_payload["image_embeds"] = img_emb_cpu
+            prev_tail_lat_cpu = None
+            prev_tail_cond_cpu = None
+            prev_tail_ff_cpu = None
 
-            shard_path = out_dir / f"r{rank:02d}_{idx:05d}_{row['shot_id']}.pt"
-            torch.save(shard_payload, str(shard_path))
-            shard_records.append(
-                {
-                    "shot_id": row["shot_id"],
-                    "shard_path": str(shard_path.resolve()),
-                    "width": args.width,
-                    "height": args.height,
-                    "num_frames": target_frames,
+            for w_idx, (start_frame, frames) in enumerate(windows):
+                arr = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 127.5 - 1.0
+                arr = _resize_preserve_aspect_center_crop(arr, args.height, args.width)
+                vid = arr.permute(1, 0, 2, 3).unsqueeze(0).to(device=device, dtype=torch.float32)
+
+                lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
+
+                # Also encode exact 17-frame tail (`T_lat = 5`) for true 3D-VAE cross-chunk State-Passing training!
+                tail_len = min(17, int(vid.shape[2]))
+                tail_len = ((tail_len - 1) // 4) * 4 + 1 if tail_len >= 5 else tail_len
+                tail_vid = vid[:, :, -tail_len:, :, :]
+                t_lat_tail, t_cond_tail, t_ff_tail = encode_video_i2v_latents(vae, tail_vid, mean_t, std_t)
+
+                img_emb_cpu = None
+                if image_encoder is not None and image_processor is not None:
+                    first_rgb_u8 = ((arr[0].permute(1, 2, 0).clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).cpu().numpy()
+                    pil_first = Image.fromarray(first_rgb_u8)
+                    clip_in = image_processor(images=pil_first, return_tensors="pt").to(device=device, dtype=dtype)
+                    clip_out = image_encoder(**clip_in, output_hidden_states=True)
+                    img_feat = (
+                        clip_out.hidden_states[-2]
+                        if getattr(clip_out, "hidden_states", None)
+                        else clip_out[0]
+                    )
+                    img_emb_cpu = img_feat.squeeze(0).to(dtype=dtype).cpu()
+
+                shard_payload: Dict[str, Any] = {
+                    "latent": lat.squeeze(0).to(dtype=dtype).cpu(),
+                    "cond_latent": cond_lat.squeeze(0).to(dtype=dtype).cpu(),
+                    "first_frame_latent": first_lat.squeeze(0).to(dtype=dtype).cpu(),
+                    "prompt_embeds": emb_cpu,
+                    "neg_prompt_embeds": neg_emb_cpu,
+                    "meta": {
+                        "shot_id": row["shot_id"],
+                        "window_index": w_idx,
+                        "start_frame": start_frame,
+                        "prompt": row["prompt"],
+                        "width": args.width,
+                        "height": args.height,
+                        "num_frames": target_frames,
+                    },
                 }
-            )
+                if prev_tail_lat_cpu is not None and prev_tail_cond_cpu is not None and prev_tail_ff_cpu is not None:
+                    shard_payload["prefix_latent"] = prev_tail_lat_cpu
+                    shard_payload["prefix_cond_latent"] = prev_tail_cond_cpu
+                    shard_payload["prefix_first_frame_latent"] = prev_tail_ff_cpu
+                if img_emb_cpu is not None:
+                    shard_payload["image_embeds"] = img_emb_cpu
+
+                prev_tail_lat_cpu = t_lat_tail.squeeze(0).to(dtype=dtype).cpu()
+                prev_tail_cond_cpu = t_cond_tail.squeeze(0).to(dtype=dtype).cpu()
+                prev_tail_ff_cpu = t_ff_tail.squeeze(0).to(dtype=dtype).cpu()
+
+                shard_path = out_dir / f"r{rank:02d}_{idx:05d}_w{w_idx:02d}_{row['shot_id']}{tag_suf}.pt"
+                torch.save(shard_payload, str(shard_path))
+                shard_records.append(
+                    {
+                        "shot_id": row["shot_id"],
+                        "window_index": w_idx,
+                        "start_frame": start_frame,
+                        "has_prefix_state": "prefix_latent" in shard_payload,
+                        "shard_path": str(shard_path.resolve()),
+                        "width": args.width,
+                        "height": args.height,
+                        "num_frames": target_frames,
+                    }
+                )
 
     rank_manifest = out_dir / f".shards_rank_{rank}.jsonl"
     rank_manifest.write_text(
@@ -259,6 +331,9 @@ def main() -> None:
                 all_lines.extend(l for l in p.read_text(encoding="utf-8").splitlines() if l.strip())
                 p.unlink(missing_ok=True)
         final_manifest = out_dir / "latents_manifest.jsonl"
+        if args.append_manifest and final_manifest.exists():
+            prev_lines = [l for l in final_manifest.read_text(encoding="utf-8").splitlines() if l.strip()]
+            all_lines = prev_lines + all_lines
         final_manifest.write_text("\n".join(all_lines) + ("\n" if all_lines else ""), encoding="utf-8")
         print(
             json.dumps(

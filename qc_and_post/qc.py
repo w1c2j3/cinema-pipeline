@@ -89,6 +89,44 @@ def _compute_frame_pair_mae(rgb_a: bytes, rgb_b: bytes) -> float:
     return acc / max(1, cnt)
 
 
+def _compute_center_detail_and_anisotropy(rgb_bytes: bytes, width: int, height: int) -> Tuple[float, float]:
+    """Compute center-foreground spatial edge sharpness (gx+gy) and streak anisotropy (gy/gx) without numpy."""
+    if width < 8 or height < 8 or len(rgb_bytes) < width * height * 3:
+        return 0.05, 1.0
+    x0, x1 = int(width * 0.20), max(int(width * 0.20) + 2, int(width * 0.80) - 1)
+    y0, y1 = int(height * 0.15), max(int(height * 0.15) + 2, int(height * 0.85) - 1)
+    sx = max(1, (x1 - x0) // 32)
+    sy = max(1, (y1 - y0) // 24)
+    row_stride = width * 3
+    gx_acc = 0.0
+    gy_acc = 0.0
+    cnt = 0
+    for y in range(y0, y1, sy):
+        base_y = y * row_stride
+        for x in range(x0, x1, sx):
+            idx = base_y + x * 3
+            idx_r = idx + 3
+            idx_d = idx + row_stride
+            gx_acc += (
+                abs(rgb_bytes[idx_r] - rgb_bytes[idx])
+                + abs(rgb_bytes[idx_r + 1] - rgb_bytes[idx + 1])
+                + abs(rgb_bytes[idx_r + 2] - rgb_bytes[idx + 2])
+            ) / (3.0 * 255.0)
+            gy_acc += (
+                abs(rgb_bytes[idx_d] - rgb_bytes[idx])
+                + abs(rgb_bytes[idx_d + 1] - rgb_bytes[idx + 1])
+                + abs(rgb_bytes[idx_d + 2] - rgb_bytes[idx + 2])
+            ) / (3.0 * 255.0)
+            cnt += 1
+    if cnt == 0:
+        return 0.05, 1.0
+    gx = gx_acc / cnt
+    gy = gy_acc / cnt
+    detail = 0.5 * (gx + gy)
+    anisotropy = (gy + 1e-4) / (gx + 1e-4)
+    return detail, anisotropy
+
+
 def _extract_frame_bytes_list(video_source: Any, max_sampled_frames: int = 64) -> List[Tuple[bytes, int, int]]:
     """Convert an MP4 path, numpy [T, H, W, 3] array, or sequence of bytes/PIL images into RGB byte frames."""
     if isinstance(video_source, (str, Path)):
@@ -224,14 +262,19 @@ def evaluate_video_clip_qc(
     non_blacks: List[float] = []
     rgb_means: List[Tuple[float, float, float]] = []
     inter_frame_maes: List[float] = []
+    details: List[float] = []
+    anisotropies: List[float] = []
 
     for idx, (f_bytes, w, h) in enumerate(frames):
         ml, sl, nb = _compute_rgb_stats(f_bytes, w, h)
         mr, mg, mb, _ = _compute_rgb_channel_means(f_bytes)
+        det, aniso = _compute_center_detail_and_anisotropy(f_bytes, w, h)
         lums.append(ml)
         stds.append(sl)
         non_blacks.append(nb)
         rgb_means.append((mr, mg, mb))
+        details.append(det)
+        anisotropies.append(aniso)
         if idx > 0:
             inter_frame_maes.append(_compute_frame_pair_mae(frames[idx - 1][0], f_bytes))
 
@@ -240,6 +283,8 @@ def evaluate_video_clip_qc(
     mean_std = sum(stds) / len(stds)
     min_non_black = min(non_blacks)
     motion_mae = (sum(inter_frame_maes) / len(inter_frame_maes)) if inter_frame_maes else 0.0
+    tail_maes = inter_frame_maes[4:] if len(inter_frame_maes) > 6 else inter_frame_maes
+    tail_motion_mae = (sum(tail_maes) / len(tail_maes)) if tail_maes else motion_mae
 
     # High-frequency temporal flicker: mean |l_{t+1} - 2*l_t + l_{t-1}| / 2 (second difference isolates strobing/VAE pops!)
     if len(lums) >= 3:
@@ -260,6 +305,12 @@ def evaluate_video_clip_qc(
     chroma_drift = sum(abs(end_rgb[ch] - start_rgb[ch]) for ch in range(3)) / 3.0
     exposure_drift = abs((sum(lums[-win:]) / win) - (sum(lums[:win]) / win))
 
+    start_detail = max(1e-4, sum(details[:win]) / win)
+    end_detail = sum(details[-win:]) / win
+    detail_retention = min(1.5, end_detail / start_detail)
+    start_aniso = max(1e-4, sum(anisotropies[:win]) / win)
+    max_aniso_shift = max(abs(a - start_aniso) / start_aniso for a in anisotropies) if anisotropies else 0.0
+
     # Anchor similarity against keyframe if provided
     anchor_sim = 1.0
     if keyframe_rgb:
@@ -277,13 +328,21 @@ def evaluate_video_clip_qc(
         failures.append(f"excessive_temporal_flicker(flicker={flicker_index:.3f},pop={max_pop:.3f})")
     if chroma_drift > 0.22 or exposure_drift > 0.22:
         failures.append(f"long_horizon_color_drift(chroma={chroma_drift:.3f},luma={exposure_drift:.3f})")
-    if len(frames) >= 4 and not allow_static and shot.camera.movement != "static_freeze" and motion_mae < 0.0008:
-        failures.append(f"frozen_static_ppt_video(motion={motion_mae:.5f})")
+    if detail_retention < 0.58:
+        failures.append(f"spatial_detail_collapse_or_blur(retention={detail_retention:.3f})")
+    if len(frames) >= 4 and not allow_static and shot.camera.movement != "static_freeze" and (motion_mae < 0.0008 or tail_motion_mae < 0.0006):
+        failures.append(f"frozen_static_ppt_video(motion={motion_mae:.5f},tail={tail_motion_mae:.5f})")
 
     temporal_smoothness = max(0.0, 1.0 - flicker_index * 6.0)
     drift_stability = max(0.0, 1.0 - max(chroma_drift, exposure_drift) * 2.2)
     contrast_health = min(1.0, mean_std / 0.09)
-    quality_core = 0.40 * temporal_smoothness + 0.35 * drift_stability + 0.25 * min(contrast_health, anchor_sim)
+    sharpness_health = min(1.0, detail_retention)
+    quality_core = (
+        0.35 * temporal_smoothness
+        + 0.30 * drift_stability
+        + 0.20 * min(contrast_health, anchor_sim)
+        + 0.15 * sharpness_health
+    )
     overall = round((0.35 + 0.65 * quality_core) if not failures else (0.15 + 0.35 * quality_core), 4)
     overall = max(0.0, min(1.0, overall))
 
@@ -304,6 +363,9 @@ def evaluate_video_clip_qc(
             "chroma_drift": round(chroma_drift, 4),
             "exposure_drift": round(exposure_drift, 4),
             "motion_activity": round(motion_mae, 5),
+            "tail_motion_activity": round(tail_motion_mae, 5),
+            "detail_retention": round(detail_retention, 4),
+            "anisotropy_shift": round(max_aniso_shift, 4),
             "anchor_similarity": round(anchor_sim, 4),
         },
         failure_reasons=failures,
@@ -323,21 +385,46 @@ def compare_video_backends_acceptance(
     rwkv_drift = rwkv_qc.metrics.get("chroma_drift", 0.0) + rwkv_qc.metrics.get("exposure_drift", 0.0)
     drift_reduction_ratio = round((wan_drift - rwkv_drift) / wan_drift, 4)
 
-    wan_motion = max(1e-5, wan_qc.metrics.get("motion_activity", 0.0))
-    rwkv_motion = rwkv_qc.metrics.get("motion_activity", 0.0)
-    motion_retention = round(rwkv_motion / wan_motion, 4)
+    wan_tail_motion = max(1e-5, wan_qc.metrics.get("tail_motion_activity", wan_qc.metrics.get("motion_activity", 0.0)))
+    rwkv_tail_motion = rwkv_qc.metrics.get("tail_motion_activity", rwkv_qc.metrics.get("motion_activity", 0.0))
+    motion_retention = round(rwkv_tail_motion / wan_tail_motion, 4)
 
-    flicker_ok = rwkv_qc.metrics.get("temporal_flicker", 1.0) <= wan_qc.metrics.get("temporal_flicker", 0.0) + 0.015
-    motion_ok = motion_retention >= 0.75 or rwkv_motion >= 0.002
+    wan_det = max(1e-4, wan_qc.metrics.get("detail_retention", 1.0))
+    rwkv_det = rwkv_qc.metrics.get("detail_retention", 1.0)
+    detail_ratio = round(rwkv_det / wan_det, 4)
+
+    lum_delta = abs(rwkv_qc.metrics.get("mean_luminance", 0.0) - wan_qc.metrics.get("mean_luminance", 0.0))
+    flicker_ok = rwkv_qc.metrics.get("temporal_flicker", 1.0) <= wan_qc.metrics.get("temporal_flicker", 0.0) + 0.010
+    motion_ok = motion_retention >= 0.70 or rwkv_tail_motion >= 0.0020
+    drift_ok = (
+        rwkv_qc.metrics.get("chroma_drift", 1.0) <= max(0.024, wan_qc.metrics.get("chroma_drift", 0.0) * 1.40)
+        and rwkv_qc.metrics.get("exposure_drift", 1.0) <= max(0.024, wan_qc.metrics.get("exposure_drift", 0.0) * 1.40)
+    )
+    luminance_ok = lum_delta <= 0.032
+    sharpness_ok = detail_ratio >= 0.78
+
+    reject_reasons: List[str] = list(rwkv_qc.failure_reasons)
+    if not flicker_ok:
+        reject_reasons.append("flicker_exceeds_baseline")
+    if not motion_ok:
+        reject_reasons.append(f"insufficient_tail_motion(retention={motion_retention:.3f})")
+    if not drift_ok:
+        reject_reasons.append(f"excessive_long_horizon_drift(rwkv_drift={rwkv_drift:.4f},wan_drift={wan_drift:.4f})")
+    if not luminance_ok:
+        reject_reasons.append(f"exposure_darkening_or_shift(lum_delta={lum_delta:.4f})")
+    if not sharpness_ok:
+        reject_reasons.append(f"foreground_detail_loss(detail_ratio={detail_ratio:.3f})")
 
     return {
         "shot_id": shot.shot_id,
-        "accepted": bool(rwkv_qc.passed and flicker_ok and motion_ok),
+        "accepted": bool(rwkv_qc.passed and flicker_ok and motion_ok and drift_ok and luminance_ok and sharpness_ok),
         "wan22_score": wan_qc.score,
         "rwkv7_score": rwkv_qc.score,
         "drift_reduction_ratio": drift_reduction_ratio,
         "motion_retention_ratio": motion_retention,
+        "detail_retention_ratio": detail_ratio,
+        "luminance_delta": round(lum_delta, 4),
         "wan22_metrics": wan_qc.metrics,
         "rwkv7_metrics": rwkv_qc.metrics,
-        "rwkv7_failures": rwkv_qc.failure_reasons,
+        "rwkv7_failures": reject_reasons,
     }

@@ -157,8 +157,8 @@ def _ensure_triton_kernels():
             t = (T - 1 - step) if REVERSE else step
 
             if SAVE_CHK:
-                if (step % CHUNK_SIZE) == 0:
-                    c_idx = step // CHUNK_SIZE
+                if step > 0 and (step % CHUNK_SIZE) == 0:
+                    c_idx = (step // CHUNK_SIZE) - 1
                     chk_base = SCHK_ptr + b * stride_chk_b + c_idx * stride_chk_c + h * stride_chk_h
                     tl.store(chk_base + offs_i[:, None] * N + offs_j[None, :], state)
 
@@ -434,6 +434,7 @@ def _ensure_triton_kernels():
         A_ptr,
         B_ptr,
         RK_ptr,
+        S0_ptr,
         SCHK_ptr,
         DY_ptr,
         DSF_ptr,
@@ -459,6 +460,8 @@ def _ensure_triton_kernels():
         H,
         NUM_CHUNKS,
         REVERSE: tl.constexpr,
+        HAS_S0: tl.constexpr,
+        HAS_CHK: tl.constexpr,
         HAS_DSF: tl.constexpr,
         SAVE_DS0: tl.constexpr,
         HAS_RK: tl.constexpr,
@@ -502,11 +505,19 @@ def _ensure_triton_kernels():
             s_end = tl.minimum(s_start + CHUNK_SIZE, T)
             c_len = s_end - s_start
 
-            chk_base = SCHK_ptr + b * stride_chk_b + c_idx * stride_chk_c + h * stride_chk_h
-
             for step_rev in range(0, c_len):
                 step_target = s_end - 1 - step_rev
-                s_prev = tl.load(chk_base + offs_i[:, None] * N + offs_j[None, :]).to(tl.float32)
+                if c_idx == 0:
+                    if HAS_S0:
+                        s0_base = S0_ptr + b * stride_s0_b + h * stride_s0_h
+                        s_prev = tl.load(s0_base + offs_i[:, None] * N + offs_j[None, :]).to(tl.float32)
+                    else:
+                        s_prev = tl.zeros((BV, N), dtype=tl.float32)
+                elif HAS_CHK:
+                    chk_base = SCHK_ptr + b * stride_chk_b + (c_idx - 1) * stride_chk_c + h * stride_chk_h
+                    s_prev = tl.load(chk_base + offs_i[:, None] * N + offs_j[None, :]).to(tl.float32)
+                else:
+                    s_prev = tl.zeros((BV, N), dtype=tl.float32)
                 for tau_step in range(s_start, step_target):
                     tau = (T - 1 - tau_step) if REVERSE else tau_step
                     po_j = base_bh + tau * stride_rt + offs_j
@@ -816,6 +827,8 @@ def triton_fused_wkv7(
 
             bv_fwd = _select_bv(head_dim, for_backward=False)
             num_chunks = (seq_len + eff_chunk_size - 1) // eff_chunk_size
+            saved_chunks = max(0, num_chunks - 1)
+            save_chk = bool(need_bwd and saved_chunks > 0)
 
             y = torch.empty(
                 (bsz, seq_len, n_heads, head_dim),
@@ -828,8 +841,8 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
             schk = (
-                torch.empty((bsz, num_chunks, n_heads, head_dim, head_dim), device=r_c.device, dtype=torch.float32)
-                if need_bwd
+                torch.empty((bsz, saved_chunks, n_heads, head_dim, head_dim), device=r_c.device, dtype=torch.float32)
+                if save_chk
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
             has_s0 = s0_in is not None
@@ -877,15 +890,15 @@ def triton_fused_wkv7(
                 rk_c.stride(0) if has_rk else 0,
                 s0_c.stride(0) if has_s0 else (sf.stride(0) if output_final_state else 0),
                 s0_c.stride(1) if has_s0 else (sf.stride(1) if output_final_state else 0),
-                schk.stride(0) if need_bwd else 0,
-                schk.stride(1) if need_bwd else 0,
-                schk.stride(2) if need_bwd else 0,
+                schk.stride(0) if save_chk else 0,
+                schk.stride(1) if save_chk else 0,
+                schk.stride(2) if save_chk else 0,
                 seq_len,
                 n_heads,
                 REVERSE=reverse,
                 HAS_S0=has_s0,
                 SAVE_SF=output_final_state,
-                SAVE_CHK=need_bwd,
+                SAVE_CHK=save_chk,
                 HAS_RK=has_rk,
                 CHUNK_SIZE=eff_chunk_size,
                 N=head_dim,
@@ -894,9 +907,10 @@ def triton_fused_wkv7(
             )
 
             if need_bwd:
-                ctx.save_for_backward(r_c, w_c, k_c, v_c, a_c, b_c, rk_c, schk)
+                ctx.save_for_backward(r_c, w_c, k_c, v_c, a_c, b_c, rk_c, s0_c, schk)
                 ctx.has_rk = has_rk
                 ctx.has_s0 = has_s0
+                ctx.has_chk = save_chk
                 ctx.orig_dtype = r_in.dtype
                 ctx.num_chunks = num_chunks
 
@@ -905,7 +919,7 @@ def triton_fused_wkv7(
 
         @staticmethod
         def backward(ctx, dy_in: torch.Tensor, dsf_in: Optional[torch.Tensor]):
-            r_c, w_c, k_c, v_c, a_c, b_c, rk_c, schk = ctx.saved_tensors
+            r_c, w_c, k_c, v_c, a_c, b_c, rk_c, s0_c, schk = ctx.saved_tensors
             bsz, seq_len, n_heads, head_dim = r_c.shape
             bv_bwd = _select_bv(head_dim, for_backward=True)
             num_vtiles = head_dim // bv_bwd
@@ -947,6 +961,7 @@ def triton_fused_wkv7(
                 a_c,
                 b_c,
                 rk_c,
+                s0_c,
                 schk,
                 dy_c,
                 dsf_c,
@@ -963,15 +978,17 @@ def triton_fused_wkv7(
                 r_c.stride(2),
                 dr_part.stride(0),
                 rk_c.stride(0) if ctx.has_rk else 0,
-                ds0.stride(0) if save_ds0 else (dsf_c.stride(0) if has_dsf else 0),
-                ds0.stride(1) if save_ds0 else (dsf_c.stride(1) if has_dsf else 0),
-                schk.stride(0),
-                schk.stride(1),
-                schk.stride(2),
+                s0_c.stride(0) if ctx.has_s0 else (ds0.stride(0) if save_ds0 else (dsf_c.stride(0) if has_dsf else 0)),
+                s0_c.stride(1) if ctx.has_s0 else (ds0.stride(1) if save_ds0 else (dsf_c.stride(1) if has_dsf else 0)),
+                schk.stride(0) if ctx.has_chk else 0,
+                schk.stride(1) if ctx.has_chk else 0,
+                schk.stride(2) if ctx.has_chk else 0,
                 seq_len,
                 n_heads,
                 ctx.num_chunks,
                 REVERSE=reverse,
+                HAS_S0=ctx.has_s0,
+                HAS_CHK=ctx.has_chk,
                 HAS_DSF=has_dsf,
                 SAVE_DS0=save_ds0,
                 HAS_RK=ctx.has_rk,

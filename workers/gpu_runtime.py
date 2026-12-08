@@ -1391,8 +1391,9 @@ def render_storyboard_4gpu(
             )
             existing_art = next((p for p in candidates if p.exists()), None)
             hash_matches = (
-                cached_entry is not None and cached_entry.get("render_hash") == expected_hash
-            ) or (only_shot_ids is not None and shot.shot_id not in only_shot_ids and cached_entry is None)
+                (only_shot_ids is not None and shot.shot_id not in only_shot_ids)
+                or (cached_entry is not None and cached_entry.get("render_hash") == expected_hash)
+            )
 
             if existing_art is not None and hash_matches:
                 cache_hits += 1

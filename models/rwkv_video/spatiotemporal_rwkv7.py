@@ -47,14 +47,26 @@ class RWKVStateBank:
     total_latent_frames: int = 0
 
     def get(self, layer_idx: int, target_device: Optional[Any] = None) -> Optional[Any]:
+        import torch
+
         st = self.layer_states.get(layer_idx)
-        if st is not None and target_device is not None and hasattr(st, "device") and st.device != target_device:
-            return st.to(device=target_device, non_blocking=True)
+        if st is not None and hasattr(st, "to"):
+            need_dev = target_device is not None and st.device != target_device
+            need_dt = st.dtype != torch.float32
+            if need_dev or need_dt:
+                return st.to(
+                    device=target_device if target_device is not None else st.device,
+                    dtype=torch.float32,
+                    non_blocking=True,
+                )
         return st
 
     def set(self, layer_idx: int, state: Any, base_batch_size: int = 1, offload_cpu: bool = False) -> None:
+        import torch
+
         if offload_cpu and hasattr(state, "is_cuda") and state.is_cuda:
-            cpu_t = state.detach().to(device="cpu", non_blocking=False)
+            # Store offloaded CPU host snapshot in compact BF16 (halves DDR5 footprint; upcast to FP32 on GPU read)
+            cpu_t = state.detach().to(device="cpu", dtype=torch.bfloat16, non_blocking=False)
             try:
                 cpu_t = cpu_t.pin_memory()
             except Exception:
@@ -152,6 +164,7 @@ class RWKVForwardContext:
 
     state_bank: RWKVStateBank = field(default_factory=RWKVStateBank)
     grid_thw: Optional[Tuple[int, int, int]] = None
+    current_sigma: Optional[Any] = None  # 0-D GPU/CPU float tensor in [0, 1] for noise-gated State Passing
     v_first: Optional[Any] = None
     v_first_layer_idx: Optional[int] = None  # Guarantees deterministic branch selection under torch.utils.checkpoint!
     read_state: bool = True
@@ -536,13 +549,13 @@ def build_spatiotemporal_rwkv7_block(
             mh_down: Any,
             mw_down: Any,
         ) -> torch.Tensor:
-            """Separable TensorCore matmul pooling `(H, W) -> (th, tw)` -> `[B*th*tw, T, H_heads, D_head]`."""
+            """FP32-safe separable matmul pooling `(H, W) -> (th, tw)` -> `[B*th*tw, T, H_heads, D_head]`."""
             import torch
 
-            # x5: [B*T, H, W, D] -> pool H: [B*T, th, W, D] -> pool W: [B*T, th, tw, D]
-            x_hwd = t4.reshape(bsz * t_len, h_len, w_len * dim)
-            p_h = torch.matmul(mh_down, x_hwd).view(bsz * t_len * th, w_len, dim)
-            p_hw = torch.matmul(mw_down, p_h).view(bsz, t_len, th * tw, dim)
+            orig_dt = t4.dtype
+            x_hwd = t4.reshape(bsz * t_len, h_len, w_len * dim).float()
+            p_h = torch.matmul(mh_down.float(), x_hwd).view(bsz * t_len * th, w_len, dim)
+            p_hw = torch.matmul(mw_down.float(), p_h).to(dtype=orig_dt).view(bsz, t_len, th * tw, dim)
             return p_hw.transpose(1, 2).contiguous().view(bsz * th * tw, t_len, n_heads, h_dim)
 
         @classmethod
@@ -561,12 +574,13 @@ def build_spatiotemporal_rwkv7_block(
             mh_up: Any,
             mw_up: Any,
         ) -> torch.Tensor:
-            """Separable TensorCore bilinear upsampling `[B*th*tw, T, H_heads, D_head]` -> `[B, T, H, W, H_heads, D_head]`."""
+            """FP32-safe separable bilinear upsampling `[B*th*tw, T, H_heads, D_head]` -> `[B, T, H, W, H_heads, D_head]`."""
             import torch
 
-            y_thw = tmp_out.view(bsz, th * tw, t_len, dim).transpose(1, 2).contiguous().view(bsz * t_len, th, tw * dim)
-            u_h = torch.matmul(mh_up, y_thw).view(bsz * t_len * h_len, tw, dim)
-            u_hw = torch.matmul(mw_up, u_h).view(bsz, t_len, h_len, w_len, n_heads, h_dim)
+            orig_dt = tmp_out.dtype
+            y_thw = tmp_out.view(bsz, th * tw, t_len, dim).transpose(1, 2).contiguous().view(bsz * t_len, th, tw * dim).float()
+            u_h = torch.matmul(mh_up.float(), y_thw).view(bsz * t_len * h_len, tw, dim)
+            u_hw = torch.matmul(mw_up.float(), u_h).to(dtype=orig_dt).view(bsz, t_len, h_len, w_len, n_heads, h_dim)
             return u_hw
 
         def forward(
@@ -641,7 +655,7 @@ def build_spatiotemporal_rwkv7_block(
             w_sp_raw = self.w0_sp + self.w_sp_up(w_mid)
             w_tmp_raw = self.w0_tmp + self.w_tmp_up(w_mid)
             iclr = torch.sigmoid(self.a0 + self.a_lora_up(self.a_lora_down(x_in)))
-            v_h = v.view(bsz, seq_len, self.num_heads, self.head_dim)
+            v_h = v.contiguous().view(bsz, seq_len, self.num_heads, self.head_dim)
             iclr_h = iclr.view(bsz, seq_len, self.num_heads, self.head_dim)
 
             # `not self.training` guarantees torch.utils.checkpoint's no_grad forward & enable_grad recompute
@@ -729,6 +743,10 @@ def build_spatiotemporal_rwkv7_block(
                                 prev_state = raw_prev.unsqueeze(0).expand(bsz, -1, -1, -1, -1).reshape(
                                     bsz * expected_cells, self.num_heads, self.head_dim, self.head_dim
                                 )
+                        if prev_state is not None and not ctx.capture_state and ctx.current_sigma is not None:
+                            sig = ctx.current_sigma.to(device=prev_state.device, dtype=torch.float32)
+                            gate_s = float(self.config.state_pass_scale) * (1.0 - sig).clamp(0.0, 1.0).pow(2)
+                            prev_state = prev_state * gate_s
 
                     want_capture = bool(self.config.enable_temporal_state_passing and ctx.capture_state)
                     tmp_out, next_state = triton_fused_causal_param_wkv7(
@@ -901,6 +919,10 @@ def build_spatiotemporal_rwkv7_block(
                                 prev_state = raw_prev.unsqueeze(0).expand(bsz, -1, -1, -1, -1).reshape(
                                     bsz * expected_cells, self.num_heads, self.head_dim, self.head_dim
                                 )
+                        if prev_state is not None and not ctx.capture_state and ctx.current_sigma is not None:
+                            sig = ctx.current_sigma.to(device=prev_state.device, dtype=torch.float32)
+                            gate_s = float(self.config.state_pass_scale) * (1.0 - sig).clamp(0.0, 1.0).pow(2)
+                            prev_state = prev_state * gate_s
 
                     want_capture = bool(self.config.enable_temporal_state_passing and ctx.capture_state)
 

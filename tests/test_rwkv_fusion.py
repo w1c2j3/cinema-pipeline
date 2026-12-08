@@ -645,6 +645,62 @@ class RWKVFusionTestSuite(unittest.TestCase):
             self.assertFalse(loaded_cfg.use_progressive_bridge)
             self.assertEqual(loaded_cfg.bridge_alpha, 1.0)
 
+        # 10) Verify zero-`schk` single-chunk (`seq_len <= 16`) backward exactness (with & without s0)
+        #     AND noise-gated `(1 - sigma)^2 * state_pass_scale` parity between fast-path & autograd!
+        from models.rwkv_video.triton_fused_wkv7 import is_triton_available, triton_fused_wkv7
+
+        if is_triton_available():
+            b1, t1, h1, n1 = 3, 9, 2, 128
+            r1 = torch.randn(b1, t1, h1, n1, device=device, dtype=torch.float32, requires_grad=True)
+            w1 = (-torch.rand(b1, t1, h1, n1, device=device, dtype=torch.float32) - 0.5).detach().requires_grad_(True)
+            k1 = (torch.randn(b1, t1, h1, n1, device=device, dtype=torch.float32) * 0.25).detach().requires_grad_(True)
+            v1 = torch.randn(b1, t1, h1, n1, device=device, dtype=torch.float32, requires_grad=True)
+            kk1 = torch.nn.functional.normalize(torch.randn(b1, t1, h1, n1, device=device, dtype=torch.float32), dim=-1)
+            ic1 = torch.sigmoid(torch.randn(b1, t1, h1, n1, device=device, dtype=torch.float32))
+            a1 = (-kk1).detach().requires_grad_(True)
+            bb1 = (kk1 * ic1).detach().requires_grad_(True)
+            rk1 = (torch.randn(h1, n1, device=device, dtype=torch.float32) * 0.1).detach().requires_grad_(True)
+            s0_1 = (torch.randn(b1, h1, n1, n1, device=device, dtype=torch.float32) * 0.1).detach().requires_grad_(True)
+
+            yt, sft = triton_fused_wkv7(r1, w1, k1, v1, a1, bb1, r_k=rk1, initial_state=s0_1, output_final_state=True)
+            (yt.mean() + 0.1 * sft.mean()).backward()
+            g_r_tri, g_s0_tri = r1.grad.detach().clone(), s0_1.grad.detach().clone()
+
+            r2 = r1.detach().clone().requires_grad_(True)
+            w2 = w1.detach().clone().requires_grad_(True)
+            k2 = k1.detach().clone().requires_grad_(True)
+            v2 = v1.detach().clone().requires_grad_(True)
+            a2 = a1.detach().clone().requires_grad_(True)
+            bb2 = bb1.detach().clone().requires_grad_(True)
+            rk2 = rk1.detach().clone().requires_grad_(True)
+            s0_2 = s0_1.detach().clone().requires_grad_(True)
+            yr, sfr = wkv7_forward(
+                r2,
+                w2,
+                k2,
+                v2,
+                a2,
+                bb2,
+                r_k=rk2,
+                initial_state=s0_2,
+                output_final_state=True,
+                kernel_backend=KernelBackend.TORCH,
+            )
+            (yr.mean() + 0.1 * sfr.mean()).backward()
+            self.assertLess((g_r_tri - r2.grad).abs().max().item(), 1e-5)
+            self.assertLess((g_s0_tri - s0_2.grad).abs().max().item(), 1e-5)
+
+        # Noise-gated state_pass_scale parity
+        f_pool.eval()
+        ctx_pool.read_state = True
+        ctx_pool.capture_state = False
+        t_mid_sigma = torch.tensor([600.0], device=device)
+        with torch.inference_mode():
+            out_sig_fast = f_pool(big_in, timestep=t_mid_sigma)[0]
+        with torch.enable_grad():
+            out_sig_auto = f_pool(big_in.detach().requires_grad_(True), timestep=t_mid_sigma)[0].detach()
+        self.assertLess((out_sig_fast - out_sig_auto).abs().max().item(), 5e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

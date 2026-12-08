@@ -145,9 +145,22 @@ def main() -> None:
     parser.add_argument("--spatial-scan", default="quad_alternating", choices=["bidirectional", "quad_alternating"])
     parser.add_argument("--temporal-mode", default="chunk_causal", choices=["chunk_causal", "bidirectional"])
     parser.add_argument("--kernel-backend", default="auto", choices=["auto", "fla", "triton", "torch"])
-    parser.add_argument("--temporal-grid-h", type=int, default=64)
-    parser.add_argument("--temporal-grid-w", type=int, default=64)
-    parser.add_argument("--temporal-max-layer-mb", type=float, default=256.0)
+    parser.add_argument("--temporal-grid-h", type=int, default=256)
+    parser.add_argument("--temporal-grid-w", type=int, default=256)
+    parser.add_argument("--temporal-max-layer-mb", type=float, default=16384.0)
+    parser.add_argument("--state-pass-scale", type=float, default=0.30)
+    parser.add_argument(
+        "--cfg-neg-prob",
+        type=float,
+        default=0.25,
+        help="Probability of training on CFG negative_prompt embeddings so 3.5*v_pos - 2.5*v_neg stays sharp",
+    )
+    parser.add_argument(
+        "--ctrl-lr-mult",
+        type=float,
+        default=5.0,
+        help="LR multiplier on zero-init RWKV-7 decay/ICLR/token-shift/gate control params vs warm-started QKVO",
+    )
     parser.add_argument("--resume-rwkv-checkpoint", default="", help="Optional Stage 1 checkpoint dir to resume")
     parser.add_argument("--alpha-start", type=float, default=0.05, help="Initial bridge alpha in Stage 2 annealing")
     parser.add_argument("--alpha-end", type=float, default=1.0, help="Final bridge alpha in Stage 2 annealing")
@@ -253,6 +266,7 @@ def main() -> None:
         temporal_grid_max_h=args.temporal_grid_h,
         temporal_grid_max_w=args.temporal_grid_w,
         temporal_max_state_mb_per_layer=args.temporal_max_layer_mb,
+        state_pass_scale=args.state_pass_scale,
         use_progressive_bridge=use_bridge,
         bridge_alpha=0.0 if args.stage == "align" else args.alpha_start,
         base_model_id=model_id,
@@ -284,8 +298,30 @@ def main() -> None:
     # In Stage 1 immediate layer-wise backward, skip DDP wrapper and all_reduce RWKV grads directly after sweep
     use_ddp = bool(world_size > 1 and args.stage == "flow")
     ddp_model = DDP(student, device_ids=[local_rank], find_unused_parameters=False) if use_ddp else student
-    trainable_params = [p for p in student.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=1e-2, fused=(not is_rocm))
+    proj_params: List[Any] = []
+    ctrl_decay_params: List[Any] = []
+    ctrl_nodecay_params: List[Any] = []
+    for pname, p in student.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(tag in pname for tag in ("rkvg_proj", "o_proj", "norm_r", "norm_k")):
+            proj_params.append(p)
+        elif p.ndim <= 1 or "token_shift_3d" in pname or "ln_x" in pname:
+            ctrl_nodecay_params.append(p)
+        else:
+            ctrl_decay_params.append(p)
+    trainable_params = proj_params + ctrl_decay_params + ctrl_nodecay_params
+    ctrl_lr = float(args.lr) * max(1.0, float(args.ctrl_lr_mult))
+    param_groups = [
+        g
+        for g in (
+            {"params": proj_params, "lr": args.lr, "weight_decay": 1e-2},
+            {"params": ctrl_decay_params, "lr": ctrl_lr, "weight_decay": 1e-2},
+            {"params": ctrl_nodecay_params, "lr": ctrl_lr, "weight_decay": 0.0},
+        )
+        if g["params"]
+    ]
+    opt = torch.optim.AdamW(param_groups, lr=args.lr, fused=(not is_rocm))
 
     sigma_min, sigma_max = resolve_expert_timestep_bounds(
         target_expert=args.target_expert,
@@ -320,7 +356,9 @@ def main() -> None:
             idx_list.append(epoch_indices[pos])
         cursor += args.batch_size * world_size
 
-        samples = [dataset[i] for i in idx_list]
+        raw_samples = [dataset[i] for i in idx_list]
+        ref_shape = raw_samples[0]["latent"].shape
+        samples = [s if s["latent"].shape == ref_shape else raw_samples[0] for s in raw_samples]
         lat_b = torch.stack([s["latent"] for s in samples]).to(device=device, dtype=dtype)
         ff_b = torch.stack([s["first_frame_latent"] for s in samples]).to(device=device, dtype=dtype)
         cond_b: Optional[torch.Tensor] = (
@@ -328,49 +366,91 @@ def main() -> None:
             if all("cond_latent" in s for s in samples)
             else None
         )
-        emb_b = torch.stack([s["prompt_embeds"] for s in samples]).to(device=device, dtype=dtype)
+        use_neg_cfg = (
+            args.cfg_neg_prob > 0.0
+            and all("neg_prompt_embeds" in s for s in samples)
+            and rng.random() < args.cfg_neg_prob
+        )
+        emb_key = "neg_prompt_embeds" if use_neg_cfg else "prompt_embeds"
+        emb_b = torch.stack([s[emb_key] for s in samples]).to(device=device, dtype=dtype)
         img_emb_b: Optional[torch.Tensor] = (
             torch.stack([s["image_embeds"] for s in samples]).to(device=device, dtype=dtype)
             if (accepts_img_embeds and all("image_embeds" in s for s in samples))
             else None
         )
 
+        has_true_prefix = all(
+            ("prefix_latent" in s and "prefix_cond_latent" in s and "prefix_first_frame_latent" in s)
+            for s in samples
+        )
         do_state_split = (
             rwkv_cfg.enable_temporal_state_passing
-            and lat_b.shape[2] >= 4
+            and args.stage == "flow"
             and args.state_pass_prob > 0.0
+            and (has_true_prefix or lat_b.shape[2] >= 4)
             and rng.random() < args.state_pass_prob
         )
         if do_state_split:
-            t_mid = lat_b.shape[2] // 2
-            prefix_lat = lat_b[:, :, :t_mid]
-            prefix_cond = cond_b[:, :, :t_mid] if cond_b is not None else None
-            t_zero = torch.zeros((len(idx_list),), device=device, dtype=dtype)
-            pre_in, pre_t, _ = prepare_wan_conditioning_step(
-                student,
-                noisy_latents=prefix_lat,
-                timestep=t_zero,
-                first_frame_latent=ff_b,
-                cond_latent=prefix_cond,
-                expand_timesteps=expand_timesteps,
-            )
+            t_zero = torch.zeros((len(samples),), device=device, dtype=dtype)
             extra_kw = {"encoder_hidden_states_image": img_emb_b} if img_emb_b is not None else {}
-            with torch.no_grad():
-                ctx.read_state = False
-                ctx.capture_state = True
-                ctx.capture_bridge_pairs = False
-                student(
-                    hidden_states=pre_in,
-                    timestep=pre_t,
-                    encoder_hidden_states=emb_b,
-                    return_dict=False,
-                    **extra_kw,
+            if has_true_prefix:
+                # Exact consecutive 3D-VAE window State Passing: denoise full `lat_b` with true 3D-VAE `cond_b`!
+                prefix_lat = torch.stack([s["prefix_latent"] for s in samples]).to(device=device, dtype=dtype)
+                prefix_cond = torch.stack([s["prefix_cond_latent"] for s in samples]).to(device=device, dtype=dtype)
+                prefix_ff = torch.stack([s["prefix_first_frame_latent"] for s in samples]).to(device=device, dtype=dtype)
+                pre_in, pre_t, _ = prepare_wan_conditioning_step(
+                    student,
+                    noisy_latents=prefix_lat,
+                    timestep=t_zero,
+                    first_frame_latent=prefix_ff,
+                    cond_latent=prefix_cond,
+                    expand_timesteps=expand_timesteps,
                 )
-            lat_b = lat_b[:, :, t_mid:]
-            ff_b = lat_b[:, :, :1]
-            cond_b = None
-            ctx.read_state = True
-            ctx.capture_state = False
+                with torch.no_grad():
+                    ctx.read_state = False
+                    ctx.capture_state = True
+                    ctx.capture_bridge_pairs = False
+                    student(
+                        hidden_states=pre_in,
+                        timestep=pre_t,
+                        encoder_hidden_states=emb_b,
+                        return_dict=False,
+                        **extra_kw,
+                    )
+                ctx.read_state = True
+                ctx.capture_state = False
+            else:
+                t_mid = lat_b.shape[2] // 2
+                prefix_lat = lat_b[:, :, :t_mid]
+                prefix_cond = cond_b[:, :, :t_mid] if cond_b is not None else None
+                pre_in, pre_t, _ = prepare_wan_conditioning_step(
+                    student,
+                    noisy_latents=prefix_lat,
+                    timestep=t_zero,
+                    first_frame_latent=ff_b,
+                    cond_latent=prefix_cond,
+                    expand_timesteps=expand_timesteps,
+                )
+                with torch.no_grad():
+                    ctx.read_state = False
+                    ctx.capture_state = True
+                    ctx.capture_bridge_pairs = False
+                    student(
+                        hidden_states=pre_in,
+                        timestep=pre_t,
+                        encoder_hidden_states=emb_b,
+                        return_dict=False,
+                        **extra_kw,
+                    )
+                lat_b = lat_b[:, :, t_mid:]
+                ff_b = lat_b[:, :, :1]
+                if cond_b is not None:
+                    # Preserve true 3D-VAE normalized zero-frame bias in `cond_b[:, :, 1:]` rather than raw 0.0!
+                    tail_cond = cond_b[:, :, t_mid:].clone()
+                    tail_cond[:, :, :1] = ff_b
+                    cond_b = tail_cond
+                ctx.read_state = True
+                ctx.capture_state = False
         else:
             ctx.read_state = False
             ctx.capture_state = False
