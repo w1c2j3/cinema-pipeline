@@ -57,13 +57,9 @@ class RWKVStateBank:
         import torch
 
         if offload_cpu and hasattr(state, "is_cuda") and state.is_cuda:
-            # Store offloaded CPU host snapshot in compact BF16 (halves DDR5 footprint; upcast to FP32 on GPU read)
-            cpu_t = state.detach().to(device="cpu", dtype=torch.bfloat16, non_blocking=False)
-            try:
-                cpu_t = cpu_t.pin_memory()
-            except Exception:
-                pass
-            self.layer_states[layer_idx] = cpu_t
+            # Store offloaded CPU host snapshot in compact BF16 WITHOUT dynamic `pin_memory()`
+            # (`cudaHostRegister` on multi-GB buffers stalls Linux page tables for 2-3s/layer!).
+            self.layer_states[layer_idx] = state.detach().to(device="cpu", dtype=torch.bfloat16, non_blocking=False)
         else:
             self.layer_states[layer_idx] = state
         self.base_batch_size = base_batch_size
@@ -83,22 +79,20 @@ class RWKVStateBank:
 
     def set_shift(self, layer_idx: int, last_frame_5d: Any, offload_cpu: bool = False) -> None:
         if offload_cpu and hasattr(last_frame_5d, "is_cuda") and last_frame_5d.is_cuda:
-            cpu_s = last_frame_5d.detach().to(device="cpu", non_blocking=False)
-            try:
-                cpu_s = cpu_s.pin_memory()
-            except Exception:
-                pass
-            self.shift_states[layer_idx] = cpu_s
+            self.shift_states[layer_idx] = last_frame_5d.detach().to(device="cpu", non_blocking=False)
         else:
             self.shift_states[layer_idx] = last_frame_5d
 
-    def offload_to_cpu(self, pin: bool = True) -> "RWKVStateBank":
-        """Move all stored layer_states and shift_states off GPU into (pinned) host RAM."""
-        for d in (self.layer_states, self.shift_states):
+    def offload_to_cpu(self, pin: bool = False) -> "RWKVStateBank":
+        """Move all stored layer_states and shift_states off GPU into host RAM."""
+        import torch
+
+        for idx_d, d in enumerate((self.layer_states, self.shift_states)):
             for k, v in list(d.items()):
                 if hasattr(v, "is_cuda") and v.is_cuda:
-                    cv = v.detach().to(device="cpu")
-                    if pin:
+                    dt = torch.bfloat16 if idx_d == 0 else v.dtype
+                    cv = v.detach().to(device="cpu", dtype=dt)
+                    if pin and cv.numel() * cv.element_size() <= 64 * 1024 * 1024:
                         try:
                             cv = cv.pin_memory()
                         except Exception:
@@ -302,6 +296,12 @@ def build_spatiotemporal_rwkv7_block(
             self.config = config
             self.scan_axis = config.scan_orientation_for_layer(layer_idx)
             self._context = context
+            stride_sp = max(1, int(getattr(config, "state_pass_layer_stride", 1)))
+            replaced_all = config.replaced_layer_indices(max(layer_idx + 1, 40))
+            ord_idx = replaced_all.index(layer_idx) if layer_idx in replaced_all else layer_idx
+            self.carries_cross_chunk_state = bool(
+                config.enable_temporal_state_passing and ((ord_idx % stride_sp) == 0)
+            )
 
             lw = min(config.low_rank_decay_dim, hidden_size)
             la = min(config.low_rank_iclr_dim, hidden_size)
@@ -725,7 +725,7 @@ def build_spatiotemporal_rwkv7_block(
                         out_in = None
 
                     prev_state = None
-                    if self.config.enable_temporal_state_passing and ctx.read_state:
+                    if self.carries_cross_chunk_state and ctx.read_state:
                         raw_prev = ctx.state_bank.get(self.layer_idx, target_device=r_tm.device)
                         if raw_prev is not None:
                             expected_cells = th * tw
@@ -744,7 +744,7 @@ def build_spatiotemporal_rwkv7_block(
                                 prev_state = prev_state * gate_s.to(dtype=prev_state.dtype)
                         del raw_prev
 
-                    want_capture = bool(self.config.enable_temporal_state_passing and ctx.capture_state)
+                    want_capture = bool(self.carries_cross_chunk_state and ctx.capture_state)
                     tmp_out, next_state = triton_fused_causal_param_wkv7(
                         r=r_tm,
                         w_raw=w_tm,
@@ -905,7 +905,7 @@ def build_spatiotemporal_rwkv7_block(
                             w_tm = _to_temporal(w_tmp.view(bsz, seq_len, self.num_heads, self.head_dim))
 
                     prev_state = None
-                    if self.config.enable_temporal_state_passing and ctx.read_state:
+                    if self.carries_cross_chunk_state and ctx.read_state:
                         raw_prev = ctx.state_bank.get(self.layer_idx, target_device=r_tm.device)
                         if raw_prev is not None:
                             expected_cells = th * tw
@@ -924,7 +924,7 @@ def build_spatiotemporal_rwkv7_block(
                                 prev_state = prev_state * gate_s.to(dtype=prev_state.dtype)
                         del raw_prev
 
-                    want_capture = bool(self.config.enable_temporal_state_passing and ctx.capture_state)
+                    want_capture = bool(self.carries_cross_chunk_state and ctx.capture_state)
 
                     if self.config.temporal_mode == TemporalMode.BIDIRECTIONAL and not want_capture:
                         yf, _ = wkv7_forward(

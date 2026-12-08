@@ -110,6 +110,12 @@ class RWKVVideoConfig(BaseModel):
         le=1.0,
         description="Base strength of cross-segment clean t=0 temporal state prior, modulated by (1 - sigma)^2 during denoising.",
     )
+    state_pass_layer_stride: int = Field(
+        default=5,
+        ge=1,
+        le=40,
+        description="Carry cross-chunk RWKVStateBank on every N-th replaced RWKV layer (1=all layers, 5=6 anchor layers -> 5x faster PCIe & 5x lower RAM while keeping 100% unpooled intra-chunk Temporal WKV7 on all 30 layers!).",
+    )
     offload_state_to_cpu: bool = Field(
         default=True,
         description="Offload RWKVStateBank tensors to pinned CPU RAM between clips/experts to save GPU VRAM.",
