@@ -1475,11 +1475,22 @@ def render_storyboard_4gpu(
         )
 
         shot_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
+        shard_loads_ms = [0 for _ in range(eff_gpus)]
+        indexed_groups = sorted(
+            enumerate(chain_groups),
+            key=lambda item: (-sum(s.duration_ms for s in item[1]), item[0]),
+        )
+        group_to_slot: Dict[int, int] = {}
+        for gi, grp in indexed_groups:
+            best_slot = min(range(eff_gpus), key=lambda sl: (shard_loads_ms[sl], sl))
+            group_to_slot[gi] = best_slot
+            shard_loads_ms[best_slot] += sum(s.duration_ms for s in grp)
         for gi, grp in enumerate(chain_groups):
+            slot = group_to_slot[gi]
             for s in grp:
                 sd = s.model_dump(mode="json")
                 sd["_reuse_existing_keyframe"] = s.shot_id in reuse_kf_ids
-                shot_shards[gi % eff_gpus].append(sd)
+                shot_shards[slot].append(sd)
 
         scene_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
         for si, st in enumerate(scene_tasks):
