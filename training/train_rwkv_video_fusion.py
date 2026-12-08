@@ -339,6 +339,7 @@ def main() -> None:
     torch.cuda.reset_peak_memory_stats(device)
     t0 = time.perf_counter()
     losses: List[float] = []
+    prev_lat_shape: Optional[Any] = None
     ddp_model.train()
 
     for step in range(args.steps):
@@ -358,6 +359,10 @@ def main() -> None:
 
         raw_samples = [dataset[i] for i in idx_list]
         ref_shape = raw_samples[0]["latent"].shape
+        if prev_lat_shape is not None and ref_shape != prev_lat_shape:
+            # Release variable-shape blocks when alternating 480px33f and 720px17f shards
+            torch.cuda.empty_cache()
+        prev_lat_shape = ref_shape
         samples = [s if s["latent"].shape == ref_shape else raw_samples[0] for s in raw_samples]
         lat_b = torch.stack([s["latent"] for s in samples]).to(device=device, dtype=dtype)
         ff_b = torch.stack([s["first_frame_latent"] for s in samples]).to(device=device, dtype=dtype)

@@ -947,13 +947,15 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
 
+            dt = ctx.orig_dtype
+            part_dt = torch.bfloat16 if dt == torch.bfloat16 else torch.float32
             part_shape = (num_vtiles, bsz, seq_len, n_heads, head_dim)
-            dr_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
-            dw_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
-            dk_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
-            da_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
-            db_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
-            dv = torch.empty_like(dy_c)
+            dr_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
+            dw_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
+            dk_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
+            da_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
+            db_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
+            dv = torch.empty((bsz, seq_len, n_heads, head_dim), device=r_c.device, dtype=part_dt)
 
             drk_part = (
                 torch.empty((num_vtiles, bsz * n_heads, head_dim), device=r_c.device, dtype=torch.float32)
@@ -1013,7 +1015,6 @@ def triton_fused_wkv7(
                 num_warps=1,
             )
 
-            dt = ctx.orig_dtype
             if num_vtiles == 1:
                 dr = dr_part[0].to(dtype=dt)
                 dw = dw_part[0].to(dtype=dt)
@@ -1021,11 +1022,11 @@ def triton_fused_wkv7(
                 da = da_part[0].to(dtype=dt)
                 db = db_part[0].to(dtype=dt)
             else:
-                dr = dr_part.sum(dim=0).to(dtype=dt)
-                dw = dw_part.sum(dim=0).to(dtype=dt)
-                dk = dk_part.sum(dim=0).to(dtype=dt)
-                da = da_part.sum(dim=0).to(dtype=dt)
-                db = db_part.sum(dim=0).to(dtype=dt)
+                dr = dr_part.float().sum(dim=0).to(dtype=dt)
+                dw = dw_part.float().sum(dim=0).to(dtype=dt)
+                dk = dk_part.float().sum(dim=0).to(dtype=dt)
+                da = da_part.float().sum(dim=0).to(dtype=dt)
+                db = db_part.float().sum(dim=0).to(dtype=dt)
 
             drk = (
                 drk_part.sum(dim=0).view(bsz, n_heads, head_dim).sum(dim=0).to(dtype=dt)
