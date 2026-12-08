@@ -702,9 +702,13 @@ def triton_fused_causal_param_wkv7(
 
     has_s0 = initial_state is not None
     s0_c = (
-        initial_state.to(dtype=torch.float32).contiguous()
-        if has_s0
-        else torch.empty((1,), device=r.device, dtype=torch.float32)
+        initial_state.contiguous()
+        if (has_s0 and initial_state.dtype in (torch.float32, torch.bfloat16))
+        else (
+            initial_state.to(dtype=torch.float32).contiguous()
+            if has_s0
+            else torch.empty((1,), device=r.device, dtype=torch.float32)
+        )
     )
     sf = (
         torch.empty((bsz, n_heads, head_dim, head_dim), device=r.device, dtype=torch.float32)
@@ -846,11 +850,20 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
             has_s0 = s0_in is not None
-            s0_c = (
-                s0_in.to(dtype=torch.float32).contiguous()
-                if has_s0
-                else torch.empty((1,), device=r_c.device, dtype=torch.float32)
-            )
+            need_ds0 = bool(has_s0 and s0_in.requires_grad)
+            if has_s0 and not need_ds0 and s0_in.dtype == torch.bfloat16 and s0_in.is_contiguous():
+                s0_c = s0_in
+            else:
+                s0_dtype = (
+                    torch.bfloat16
+                    if (has_s0 and not need_ds0 and r_in.dtype == torch.bfloat16)
+                    else torch.float32
+                )
+                s0_c = (
+                    s0_in.to(dtype=s0_dtype).contiguous()
+                    if has_s0
+                    else torch.empty((1,), device=r_c.device, dtype=torch.float32)
+                )
             has_rk = rk_in is not None
             rk_c = (
                 rk_in.to(dtype=torch.float32).contiguous()
@@ -910,6 +923,7 @@ def triton_fused_wkv7(
                 ctx.save_for_backward(r_c, w_c, k_c, v_c, a_c, b_c, rk_c, s0_c, schk)
                 ctx.has_rk = has_rk
                 ctx.has_s0 = has_s0
+                ctx.need_ds0 = need_ds0
                 ctx.has_chk = save_chk
                 ctx.orig_dtype = r_in.dtype
                 ctx.num_chunks = num_chunks
@@ -945,7 +959,7 @@ def triton_fused_wkv7(
                 if ctx.has_rk
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
-            save_ds0 = ctx.has_s0
+            save_ds0 = bool(ctx.need_ds0)
             ds0 = (
                 torch.empty((bsz, n_heads, head_dim, head_dim), device=r_c.device, dtype=torch.float32)
                 if save_ds0

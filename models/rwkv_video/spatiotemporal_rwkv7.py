@@ -47,18 +47,10 @@ class RWKVStateBank:
     total_latent_frames: int = 0
 
     def get(self, layer_idx: int, target_device: Optional[Any] = None) -> Optional[Any]:
-        import torch
-
         st = self.layer_states.get(layer_idx)
-        if st is not None and hasattr(st, "to"):
-            need_dev = target_device is not None and st.device != target_device
-            need_dt = st.dtype != torch.float32
-            if need_dev or need_dt:
-                return st.to(
-                    device=target_device if target_device is not None else st.device,
-                    dtype=torch.float32,
-                    non_blocking=True,
-                )
+        if st is not None and target_device is not None and hasattr(st, "device") and st.device != target_device:
+            # Transfer offloaded BF16 state directly to GPU without 2x FP32 expansion (Triton upcasts in SRAM registers!)
+            return st.to(device=target_device, non_blocking=True)
         return st
 
     def set(self, layer_idx: int, state: Any, base_batch_size: int = 1, offload_cpu: bool = False) -> None:
@@ -746,7 +738,11 @@ def build_spatiotemporal_rwkv7_block(
                         if prev_state is not None and not ctx.capture_state and ctx.current_sigma is not None:
                             sig = ctx.current_sigma.to(device=prev_state.device, dtype=torch.float32)
                             gate_s = float(self.config.state_pass_scale) * (1.0 - sig).clamp(0.0, 1.0).pow(2)
-                            prev_state = prev_state * gate_s
+                            if not prev_state.requires_grad and raw_prev is not ctx.state_bank.layer_states.get(self.layer_idx):
+                                prev_state.mul_(gate_s.to(dtype=prev_state.dtype))
+                            else:
+                                prev_state = prev_state * gate_s.to(dtype=prev_state.dtype)
+                        del raw_prev
 
                     want_capture = bool(self.config.enable_temporal_state_passing and ctx.capture_state)
                     tmp_out, next_state = triton_fused_causal_param_wkv7(
@@ -922,7 +918,11 @@ def build_spatiotemporal_rwkv7_block(
                         if prev_state is not None and not ctx.capture_state and ctx.current_sigma is not None:
                             sig = ctx.current_sigma.to(device=prev_state.device, dtype=torch.float32)
                             gate_s = float(self.config.state_pass_scale) * (1.0 - sig).clamp(0.0, 1.0).pow(2)
-                            prev_state = prev_state * gate_s
+                            if not prev_state.requires_grad and raw_prev is not ctx.state_bank.layer_states.get(self.layer_idx):
+                                prev_state.mul_(gate_s.to(dtype=prev_state.dtype))
+                            else:
+                                prev_state = prev_state * gate_s.to(dtype=prev_state.dtype)
+                        del raw_prev
 
                     want_capture = bool(self.config.enable_temporal_state_passing and ctx.capture_state)
 
