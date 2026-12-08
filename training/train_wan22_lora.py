@@ -44,6 +44,7 @@ def main() -> None:
         _read_bounded_frames,
         _resize_preserve_aspect_center_crop,
         encode_video_i2v_latents,
+        encode_wan_t5_prompt,
     )
     from training.train_rwkv_video_fusion import sample_flow_shifted_sigmas
     from workers.model_loader import (
@@ -118,14 +119,13 @@ def main() -> None:
             vid = arr.permute(1, 0, 2, 3).unsqueeze(0).to(device=device, dtype=torch.float32)
             lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
 
-            tok = tokenizer(
+            emb = encode_wan_t5_prompt(
+                text_encoder,
+                tokenizer,
                 r.get("prompt", ""),
-                padding="max_length",
-                max_length=512,
-                truncation=True,
-                return_tensors="pt",
-            ).to(device)
-            emb = text_encoder(tok.input_ids, tok.attention_mask)[0]
+                device=device,
+                dtype=dtype,
+            )
             cached.append(
                 (
                     lat.squeeze(0).to(dtype=dtype).cpu(),

@@ -18,6 +18,7 @@ import argparse
 from collections import OrderedDict
 import inspect
 import json
+import math
 import os
 import random
 import sys
@@ -60,11 +61,11 @@ def resolve_expert_timestep_bounds(
     if expert_role == "high_noise":
         return (b, hi_cap)
     if expert_role == "low_noise":
-        return (0.02, b)
+        return (0.005, b)
     if expert_role == "unified" or not has_dual_moe:
-        return (0.02, 0.995)
+        return (0.005, 0.995)
     if target_expert == "transformer_2":
-        return (0.02, b)
+        return (0.005, b)
     return (b, hi_cap)
 
 
@@ -74,12 +75,12 @@ def sample_flow_shifted_sigmas(
     sigma_max: float,
     flow_shift: float,
     device: Any,
+    low_noise_mix: float = 0.35,
 ) -> Any:
-    """Sample noise levels `sigma in [sigma_min, sigma_max]` following UniPC `flow_shift` density.
+    """Sample noise levels `sigma in [sigma_min, sigma_max]` following UniPC `flow_shift` + low-noise tail coverage.
 
-    With `sigma(u) = (s * u) / (1 + (s - 1) * u)`, its exact inverse is `u(sigma) = sigma / (s - (s - 1) * sigma)`.
-    Sampling `u ~ Uniform(u(sigma_min), u(sigma_max))` and mapping through `sigma(u)` reproduces the exact
-    inference step distribution of `UniPCMultistepScheduler(flow_shift=3.0)` while strictly respecting `[sigma_min, sigma_max]`.
+    Pure `flow_shift=3.0` puts <8% of samples below `sigma=0.17` (the final UniPC steps where 16x16 patch
+    sharpness is decided). Mixing `low_noise_mix` uniform coverage ensures low-noise refinement is rock-solid.
     """
     import torch
 
@@ -90,7 +91,12 @@ def sample_flow_shifted_sigmas(
     u_min = sigma_min / max(1e-6, s - (s - 1.0) * sigma_min)
     u_max = sigma_max / max(1e-6, s - (s - 1.0) * sigma_max)
     u = torch.empty((batch_size,), device=device, dtype=torch.float32).uniform_(u_min, u_max)
-    return (s * u) / (1.0 + (s - 1.0) * u)
+    shifted = (s * u) / (1.0 + (s - 1.0) * u)
+    if low_noise_mix <= 0.0:
+        return shifted
+    unif = torch.empty((batch_size,), device=device, dtype=torch.float32).uniform_(sigma_min, sigma_max)
+    choose_unif = torch.rand((batch_size,), device=device) < float(low_noise_mix)
+    return torch.where(choose_unif, unif, shifted)
 
 
 class StreamingLatentShardDataset:
@@ -162,8 +168,14 @@ def main() -> None:
         help="LR multiplier on zero-init RWKV-7 decay/ICLR/token-shift/gate control params vs warm-started QKVO",
     )
     parser.add_argument("--resume-rwkv-checkpoint", default="", help="Optional Stage 1 checkpoint dir to resume")
-    parser.add_argument("--alpha-start", type=float, default=0.05, help="Initial bridge alpha in Stage 2 annealing")
+    parser.add_argument("--alpha-start", type=float, default=0.25, help="Initial bridge alpha in Stage 2 annealing")
     parser.add_argument("--alpha-end", type=float, default=1.0, help="Final bridge alpha in Stage 2 annealing")
+    parser.add_argument(
+        "--alpha-anneal-ratio",
+        type=float,
+        default=0.45,
+        help="Fraction of Stage 2 steps to anneal alpha_start -> alpha_end; remaining steps train at pure alpha_end!",
+    )
     parser.add_argument(
         "--velocity-distill-weight",
         type=float,
@@ -315,9 +327,9 @@ def main() -> None:
     param_groups = [
         g
         for g in (
-            {"params": proj_params, "lr": args.lr, "weight_decay": 1e-2},
-            {"params": ctrl_decay_params, "lr": ctrl_lr, "weight_decay": 1e-2},
-            {"params": ctrl_nodecay_params, "lr": ctrl_lr, "weight_decay": 0.0},
+            {"params": proj_params, "lr": args.lr, "base_lr": args.lr, "weight_decay": 1e-2},
+            {"params": ctrl_decay_params, "lr": ctrl_lr, "base_lr": ctrl_lr, "weight_decay": 1e-2},
+            {"params": ctrl_nodecay_params, "lr": ctrl_lr, "base_lr": ctrl_lr, "weight_decay": 0.0},
         )
         if g["params"]
     ]
@@ -343,6 +355,12 @@ def main() -> None:
     ddp_model.train()
 
     for step in range(args.steps):
+        # Smooth Cosine Annealing LR decay down to 8% of initial LR to prevent end-of-training patch jitter
+        cos_prog = step / max(1, args.steps - 1)
+        lr_mult = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * cos_prog))
+        for pg in opt.param_groups:
+            pg["lr"] = float(pg["base_lr"]) * lr_mult
+
         state_bank.reset()
         ctx.force_teacher_only = False
         ctx.immediate_layer_backward_fn = None
@@ -511,7 +529,8 @@ def main() -> None:
                         dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
             step_loss_val = sum(ctx.immediate_layer_losses) / len(ctx.immediate_layer_losses)
         else:
-            progress = step / max(1, args.steps - 1)
+            anneal_steps = max(1, int(round(float(args.alpha_anneal_ratio) * max(1, args.steps - 1))))
+            progress = min(1.0, step / float(anneal_steps))
             cur_alpha = args.alpha_start + (args.alpha_end - args.alpha_start) * progress
             set_bridge_alpha(student, max(1e-2, cur_alpha))
 

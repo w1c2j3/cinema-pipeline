@@ -100,6 +100,59 @@ def _read_video_windows(clip_path: Path, window_frames: int, stride_frames: int 
     return windows
 
 
+def _read_bounded_frames(clip_path: Path, max_frames: int):
+    """Backward-compatible single-window frame reader for LoRA trainers."""
+    wins = _read_video_windows(clip_path, window_frames=max_frames, stride_frames=0, max_windows=1)
+    return wins[0][1] if wins else None
+
+
+def clean_wan_prompt_text(text: str) -> str:
+    """Match Diffusers `pipeline_wan_i2v.prompt_clean` whitespace & HTML unescaping."""
+    import html
+    import re
+
+    out = str(text or "")
+    try:
+        import ftfy  # type: ignore
+
+        out = ftfy.fix_text(out)
+    except Exception:
+        pass
+    out = html.unescape(html.unescape(out))
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def encode_wan_t5_prompt(
+    text_encoder: Any,
+    tokenizer: Any,
+    prompt: str,
+    device: Any,
+    dtype: Any,
+    max_length: int = 512,
+) -> Any:
+    """Encode UMT5 prompt AND zero out `<pad>` positions matching `WanImageToVideoPipeline._get_t5_prompt_embeds`.
+
+    Crucial invariant: `WanTransformerBlock.attn2` receives `attention_mask=None` and relies strictly on
+    `<pad>` positions being `0.0`! Leaving non-zero UMT5 pad vectors shifts cross-attention by >1.0 MSE on short prompts.
+    """
+    cleaned = clean_wan_prompt_text(prompt)
+    tok = tokenizer(
+        [cleaned],
+        padding="max_length",
+        max_length=max_length,
+        truncation=True,
+        add_special_tokens=True,
+        return_attention_mask=True,
+        return_tensors="pt",
+    )
+    input_ids = tok.input_ids.to(device)
+    mask = tok.attention_mask.to(device)
+    hidden = text_encoder(input_ids, mask)[0].to(device=device, dtype=dtype)
+    # Zero out all padded positions after `seq_len = mask.gt(0).sum()` exactly like Diffusers!
+    hidden = hidden * mask.gt(0).unsqueeze(-1).to(dtype=dtype)
+    return hidden
+
+
 def _resize_preserve_aspect_center_crop(frames_tchw, target_h: int, target_w: int):
     """Resize preserving aspect ratio + center crop so characters/props are never geometrically squashed."""
     import torch.nn.functional as F
@@ -221,25 +274,19 @@ def main() -> None:
             if not windows:
                 continue
 
-            tok = tokenizer(
-                row["prompt"],
-                padding="max_length",
-                max_length=512,
-                truncation=True,
-                return_tensors="pt",
-            ).to(device)
-            emb_cpu = text_encoder(tok.input_ids, tok.attention_mask)[0].squeeze(0).to(dtype=dtype).cpu()
+            emb_cpu = (
+                encode_wan_t5_prompt(text_encoder, tokenizer, row["prompt"], device=device, dtype=dtype)
+                .squeeze(0)
+                .cpu()
+            )
 
             neg_text = row.get("negative_prompt") or _DEFAULT_VIDEO_NEG
             if neg_text not in neg_cache:
-                ntok = tokenizer(
-                    neg_text,
-                    padding="max_length",
-                    max_length=512,
-                    truncation=True,
-                    return_tensors="pt",
-                ).to(device)
-                neg_cache[neg_text] = text_encoder(ntok.input_ids, ntok.attention_mask)[0].squeeze(0).to(dtype=dtype).cpu()
+                neg_cache[neg_text] = (
+                    encode_wan_t5_prompt(text_encoder, tokenizer, neg_text, device=device, dtype=dtype)
+                    .squeeze(0)
+                    .cpu()
+                )
             neg_emb_cpu = neg_cache[neg_text]
 
             prev_tail_lat_cpu = None

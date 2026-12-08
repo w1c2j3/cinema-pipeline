@@ -27,7 +27,7 @@ from models.rwkv_video.wan_surgery import (
     prepare_wan_model_input,
 )
 from models.rwkv_video.wkv7_ops import detect_available_wkv7_kernel
-from training.encode_rwkv_latents import encode_video_i2v_latents
+from training.encode_rwkv_latents import encode_video_i2v_latents, encode_wan_t5_prompt
 from workers.model_loader import detect_wan_native_fps, load_wan22_i2v_pipeline
 from workers.video_backends.base import (
     VideoBackendConfig,
@@ -266,14 +266,21 @@ class RWKVVideoBackend:
                 if prompt in self._prompt_emb_cache:
                     emb = self._prompt_emb_cache[prompt]
                 else:
-                    tok = self.pipe.tokenizer(
-                        prompt,
-                        padding="max_length",
-                        max_length=512,
-                        truncation=True,
-                        return_tensors="pt",
-                    ).to(self.device)
-                    emb = self.pipe.text_encoder(tok.input_ids, tok.attention_mask)[0].to(dtype=self.dtype)
+                    if hasattr(self.pipe, "_get_t5_prompt_embeds"):
+                        emb = self.pipe._get_t5_prompt_embeds(
+                            prompt=prompt,
+                            max_sequence_length=512,
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                    else:
+                        emb = encode_wan_t5_prompt(
+                            self.pipe.text_encoder,
+                            self.pipe.tokenizer,
+                            prompt,
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
                     if len(self._prompt_emb_cache) >= 16:
                         self._prompt_emb_cache.clear()
                     self._prompt_emb_cache[prompt] = emb

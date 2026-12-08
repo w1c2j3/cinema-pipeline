@@ -253,10 +253,10 @@ class RWKVFusionTestSuite(unittest.TestCase):
         self.assertEqual(rows[0]["shot_id"], "s1")
         self.assertEqual(rows[1]["shot_id"], "s2")
 
-        # Dual-expert MoE high/low noise bounds (matching Wan2.2-I2V-A14B boundary_ratio=0.90)
+        # Dual-expert MoE high/low noise bounds (matching Wan2.2-I2V-A14B boundary_ratio=0.90 + low-noise tail 0.005)
         self.assertEqual(resolve_expert_timestep_bounds("transformer", has_dual_moe=True, moe_boundary=0.90), (0.90, 0.995))
-        self.assertEqual(resolve_expert_timestep_bounds("transformer_2", has_dual_moe=True, moe_boundary=0.90), (0.02, 0.90))
-        self.assertEqual(resolve_expert_timestep_bounds("transformer", has_dual_moe=False, moe_boundary=0.90), (0.02, 0.995))
+        self.assertEqual(resolve_expert_timestep_bounds("transformer_2", has_dual_moe=True, moe_boundary=0.90), (0.005, 0.90))
+        self.assertEqual(resolve_expert_timestep_bounds("transformer", has_dual_moe=False, moe_boundary=0.90), (0.005, 0.995))
 
         # Verify lightweight JSON metadata inspector against real Wan2.2-I2V-A14B layout (zero weight loading!)
         fake_m = self.tmp / "wan2.2-i2v-a14b"
