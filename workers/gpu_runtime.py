@@ -561,6 +561,21 @@ def _compute_keyframe_hash(
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:20]
 
 
+def _checkpoint_fingerprint(rwkv_checkpoint: Optional[str]) -> str:
+    """Include weight file size + mtime_ns so retraining into the same directory invalidates stale video cache."""
+    raw = str(rwkv_checkpoint or "").strip()
+    if not raw:
+        return ""
+    p = Path(raw).expanduser()
+    cand = (p / "rwkv_video_fusion.safetensors") if p.is_dir() else p
+    if not cand.exists() and p.is_dir():
+        cand = p / "rwkv_video_fusion.pt"
+    if cand.exists():
+        st = cand.stat()
+        return f"{raw}@{st.st_size}:{st.st_mtime_ns}"
+    return raw
+
+
 def _compute_gpu_render_hash(
     shot: Shot,
     stage: RenderStage,
@@ -574,7 +589,7 @@ def _compute_gpu_render_hash(
         "image_model_id": image_model_id,
         "video_model_id": video_model_id if stage == RenderStage.FINAL else "",
         "video_backend": effective_video_backend if stage == RenderStage.FINAL else "keyframe_only",
-        "rwkv_checkpoint": str(rwkv_checkpoint or "") if stage == RenderStage.FINAL else "",
+        "rwkv_checkpoint": _checkpoint_fingerprint(rwkv_checkpoint) if stage == RenderStage.FINAL else "",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:20]
 
