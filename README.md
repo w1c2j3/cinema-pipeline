@@ -64,20 +64,25 @@ torchrun --nproc_per_node=4 training/encode_rwkv_latents.py \
   --manifest projects/chronolith/ep01/rwkv_datalake/manifest.jsonl \
   --output-dir projects/chronolith/ep01/rwkv_latents
 
-# 2. Stage 1: Layer-wise Attention -> RWKV-7 alignment distillation (Hybrid 3:1)
-torchrun --nproc_per_node=4 training/train_rwkv_video_fusion.py \
-  --stage align --fusion-mode hybrid_3_1 --kernel-backend auto \
-  --model-id ~/cinema-models/wan2.2-i2v-a14b \
-  --latents-manifest projects/chronolith/ep01/rwkv_latents/latents_manifest.jsonl \
-  --output-dir checkpoints/rwkv7_hybrid_stage1 --steps 500
+# 2. Stage 1: Immediate Layer-wise Attention -> RWKV-7 alignment (~36GB VRAM on 14B; transformer_2 = 75% steps first)
+for EXPERT in transformer_2 transformer; do
+  torchrun --nproc_per_node=4 training/train_rwkv_video_fusion.py \
+    --stage align --target-expert "$EXPERT" --fusion-mode hybrid_3_1 --kernel-backend auto \
+    --model-id ~/cinema-models/wan2.2-i2v-a14b \
+    --latents-manifest projects/chronolith/ep01/rwkv_latents/latents_manifest.jsonl \
+    --output-dir checkpoints/rwkv7_hybrid_stage1 --steps 500
+done
 
-# 3. Stage 2: End-to-end Rectified Flow + Teacher Velocity distillation
-torchrun --nproc_per_node=4 training/train_rwkv_video_fusion.py \
-  --stage flow --fusion-mode hybrid_3_1 --kernel-backend auto \
-  --resume-rwkv-checkpoint checkpoints/rwkv7_hybrid_stage1 \
-  --model-id ~/cinema-models/wan2.2-i2v-a14b \
-  --latents-manifest projects/chronolith/ep01/rwkv_latents/latents_manifest.jsonl \
-  --output-dir checkpoints/rwkv7_hybrid_stage2 --steps 1000
+# 3. Stage 2: End-to-end Rectified Flow + Zero-DeepCopy Teacher Velocity distillation (merges both MoE experts)
+for EXPERT in transformer_2 transformer; do
+  torchrun --nproc_per_node=4 training/train_rwkv_video_fusion.py \
+    --stage flow --target-expert "$EXPERT" --fusion-mode hybrid_3_1 --kernel-backend auto \
+    --grad-checkpoint --velocity-distill-weight 0.70 --state-pass-prob 0.50 \
+    --resume-rwkv-checkpoint checkpoints/rwkv7_hybrid_stage1 \
+    --model-id ~/cinema-models/wan2.2-i2v-a14b \
+    --latents-manifest projects/chronolith/ep01/rwkv_latents/latents_manifest.jsonl \
+    --output-dir checkpoints/rwkv7_hybrid_stage2 --steps 1000
+done
 
 # 4. Run full E2E generation with fused RWKV-7 backend (Python-native resident mode, zero C++ PPM roundtrip)
 python scripts/run_gpu_e2e.py \

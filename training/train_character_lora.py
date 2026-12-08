@@ -41,11 +41,13 @@ def main() -> None:
 
     from workers.model_loader import load_sdxl_pipeline
 
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.enable_flash_sdp(True)
-    torch.backends.cuda.enable_cudnn_sdp(True)
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    if not is_rocm:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.enable_flash_sdp(True)
+        torch.backends.cuda.enable_cudnn_sdp(True)
     torch.set_float32_matmul_precision("high")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -149,7 +151,7 @@ def main() -> None:
 
     model = DDP(unet_lora, device_ids=[local_rank]) if world_size > 1 else unet_lora
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=1e-2, fused=True)
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=1e-2, fused=(not is_rocm))
 
     torch.cuda.reset_peak_memory_stats(device)
     t_start = time.perf_counter()

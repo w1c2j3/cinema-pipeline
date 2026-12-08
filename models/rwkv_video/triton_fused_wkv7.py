@@ -2,27 +2,50 @@
 
 Works natively on BOTH NVIDIA Blackwell SM120 (CUDA) and AMD Instinct MI250 CDNA2 (ROCm).
 
-Key GPU engineering optimizations (measured on RTX 5070 Ti SM120):
-  1. `num_warps = 1` + Value-Row Tiling (`BV = 32` for head_dim=64):
-       Eliminates `__syncthreads()` shared-memory barriers on `tl.sum(..., axis=1)` inside the
-       inner token loop (pure warp-shuffle reduction!), delivering a 3x kernel speedup.
-  2. In-Register RWKV-7 Parameter Fusion (`triton_fused_wkv7_param`):
+Key GPU engineering optimizations:
+  1. `num_warps = 1` + Value-Row Tiling (`BV = 32` for head_dim<=64, `BV = 16` for head_dim=128)
+       in BOTH forward AND backward kernels:
+       Eliminates `__syncthreads()` shared-memory barriers inside the token recurrence loop AND
+       prevents register spilling on 14B models (`head_dim = 128`).
+  2. In-Register RWKV-7 Parameter Fusion (`triton_fused_bidir_param_wkv7`, `triton_fused_causal_param_wkv7`):
        Computes `kk = L2Norm(k * k_k)`, `k_eff = k * (1 + (iclr - 1) * k_a)`, `a = -kk`,
        `b = kk * iclr`, `w_decay = exp(clamp(w + w_bias))`, and `bonus = sum(r * k_eff * r_k) * v`
-       100% inside FP32 SRAM registers — eliminating 6 giant [B, L, D] intermediate HBM tensors!
-  3. Zero-Copy Independent Strides for ALL Inputs (`r, w, k, v, iclr`):
-       Reads directly from fused `rkvg_proj.chunk(4)` slices and 5D/6D video views along Row (W),
-       Col (H), or Time (T) with ZERO `permute().contiguous()`, ZERO `torch.flip`, ZERO `torch.cat`!
-  4. Exact analytical autograd backward kernel with O(T / CHUNK_SIZE) checkpoints.
+       100% inside FP32 SRAM registers, loading scalar mix weights directly on GPU (zero `.item()` sync,
+       100% `torch.compile` / CUDA Graph safe).
+  3. Zero-Copy Independent Strides for ALL Inputs (`r, w, k, v, iclr`).
+  4. Exact analytical autograd backward kernel with O(T / CHUNK_SIZE) checkpoints and BV-tiled state.
 """
 
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Optional, Tuple
+
+
+def _configure_triton_env() -> None:
+    """Ensure Triton cache directory is writable (sandbox / container safe) and silence knob warnings."""
+    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    if "TRITON_CACHE_DIR" not in os.environ:
+        default_dir = Path.home() / ".triton"
+        writable = (
+            os.access(default_dir, os.W_OK)
+            if default_dir.exists()
+            else os.access(Path.home(), os.W_OK)
+        )
+        if not writable:
+            fallback = Path(tempfile.gettempdir()) / f"triton_cache_{os.getuid()}"
+            fallback.mkdir(parents=True, exist_ok=True)
+            os.environ["TRITON_CACHE_DIR"] = str(fallback)
+
+
+_configure_triton_env()
 
 
 def is_triton_available() -> bool:
     try:
+        _configure_triton_env()
         import torch
         import triton  # type: ignore # noqa: F401
         import triton.language as tl  # type: ignore # noqa: F401
@@ -30,6 +53,18 @@ def is_triton_available() -> bool:
         return torch.cuda.is_available()
     except Exception:
         return False
+
+
+def _select_bv(head_dim: int, for_backward: bool = False) -> int:
+    """Choose value-row tile size BV keeping per-thread FP32 state registers well under 255."""
+    if for_backward:
+        # Backward holds both `dstate (BV, N)` and `s_prev (BV, N)` in FP32 registers:
+        # BV=16 at N=128 -> 2 * 16 * 128 / 32 = 128 regs/thread (zero register spilling!).
+        if head_dim >= 128:
+            return 16
+        return 32 if head_dim >= 32 else head_dim
+    # Forward holds 1 `state (BV, N)` matrix: BV=32 at N=128 -> 32 * 128 / 32 = 128 regs/thread.
+    return 32 if head_dim >= 32 else head_dim
 
 
 _TRITON_KERNELS_BUILT = False
@@ -44,6 +79,7 @@ def _ensure_triton_kernels():
     if _TRITON_KERNELS_BUILT:
         return _wkv7_fwd_tiled, _wkv7_bwd_tiled, _wkv7_param_bidir_fwd, _wkv7_param_causal_fwd
 
+    _configure_triton_env()
     import triton  # type: ignore
     import triton.language as tl  # type: ignore
 
@@ -164,6 +200,7 @@ def _ensure_triton_kernels():
         KA_ptr,
         RK_ptr,
         WBWD_DELTA_ptr,
+        MIX_RAW_ptr,
         Y_ptr,
         s_rb,
         s_rt,
@@ -189,13 +226,12 @@ def _ensure_triton_kernels():
         s_yt,
         s_yh,
         s_yd,
-        mix_bwd,
         T,
         H,
         N: tl.constexpr,
         BV: tl.constexpr,
     ):
-        """Fused Bidirectional Spatial WKV7: computes kk/k_eff/a/b/decay/bonus AND blends fwd+bwd in 1 launch!"""
+        """Fused Bidirectional Spatial WKV7: loads scalar mix_raw on GPU (zero .item() host sync)."""
         pid_bh = tl.program_id(0)
         pid_v = tl.program_id(1)
         b = pid_bh // H
@@ -209,6 +245,10 @@ def _ensure_triton_kernels():
         rk_param = tl.load(RK_ptr + h * N + offs_j).to(tl.float32)
         wbwd_delta = tl.load(WBWD_DELTA_ptr + h * N + offs_j).to(tl.float32)
 
+        mix_raw = tl.load(MIX_RAW_ptr).to(tl.float32)
+        mix_bwd = tl.sigmoid(mix_raw)
+        mix_fwd = 1.0 - mix_bwd
+
         r_base = b * s_rb + h * s_rh
         w_base = b * s_wb + h * s_wh
         k_base = b * s_kb + h * s_kh
@@ -218,7 +258,6 @@ def _ensure_triton_kernels():
 
         # Pass 1: Forward (t = 0 .. T-1)
         state = tl.zeros((BV, N), dtype=tl.float32)
-        mix_fwd = 1.0 - mix_bwd
         for t in range(0, T):
             rt = tl.load(R_ptr + r_base + t * s_rt + offs_j * s_rd).to(tl.float32)
             wt_raw = tl.load(W_ptr + w_base + t * s_wt + offs_j * s_wd).to(tl.float32)
@@ -226,8 +265,6 @@ def _ensure_triton_kernels():
             vt = tl.load(V_ptr + v_base + t * s_vt + offs_i * s_vd).to(tl.float32)
             iclr = tl.load(ICLR_ptr + i_base + t * s_it + offs_j * s_id).to(tl.float32)
 
-            # softplus(-wt_raw) = log(1 + exp(-wt_raw)) -> w = -softplus(-wt_raw) - 0.5
-            # Stable softplus(-x) = max(-x, 0) + log(1 + exp(-|x|))
             neg_w = -wt_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
             w_log = tl.minimum(tl.maximum(-sp_w - 0.5, -30.0), 0.0)
@@ -247,7 +284,7 @@ def _ensure_triton_kernels():
             yf = tl.sum(state * rt[None, :], axis=1) + bonus * vt
             tl.store(Y_ptr + y_base + t * s_yt + offs_i * s_yd, mix_fwd * yf)
 
-        # Pass 2: Backward (t = T-1 .. 0), accumulate directly into Y_ptr!
+        # Pass 2: Backward (t = T-1 .. 0), accumulate directly into Y_ptr
         state = tl.zeros((BV, N), dtype=tl.float32)
         for step in range(0, T):
             t = T - 1 - step
@@ -289,6 +326,7 @@ def _ensure_triton_kernels():
         KA_ptr,
         RK_ptr,
         S0_ptr,
+        RES_SCALE_ptr,
         Y_ptr,
         SF_ptr,
         s_rb,
@@ -317,7 +355,6 @@ def _ensure_triton_kernels():
         s_yd,
         s_s0b,
         s_s0h,
-        res_scale,
         T,
         H,
         HAS_S0: tl.constexpr,
@@ -326,7 +363,7 @@ def _ensure_triton_kernels():
         N: tl.constexpr,
         BV: tl.constexpr,
     ):
-        """Fused Causal Temporal WKV7: computes kk/k_eff/a/b/decay/bonus & optionally adds res_scale*yt into Y in-place!"""
+        """Fused Causal Temporal WKV7: loads scalar res_scale on GPU (zero .item() host sync)."""
         pid_bh = tl.program_id(0)
         pid_v = tl.program_id(1)
         b = pid_bh // H
@@ -344,6 +381,7 @@ def _ensure_triton_kernels():
         kk_param = tl.load(KK_ptr + h * N + offs_j).to(tl.float32)
         ka_param = tl.load(KA_ptr + h * N + offs_j).to(tl.float32)
         rk_param = tl.load(RK_ptr + h * N + offs_j).to(tl.float32)
+        res_scale = tl.load(RES_SCALE_ptr).to(tl.float32) if ADD_TO_Y else 1.0
 
         r_base = b * s_rb + h * s_rh
         w_base = b * s_wb + h * s_wh
@@ -410,6 +448,7 @@ def _ensure_triton_kernels():
         stride_rb,
         stride_rt,
         stride_rh,
+        stride_vt_b,
         stride_rk_h,
         stride_s0_b,
         stride_s0_h,
@@ -425,28 +464,37 @@ def _ensure_triton_kernels():
         HAS_RK: tl.constexpr,
         CHUNK_SIZE: tl.constexpr,
         N: tl.constexpr,
+        BV: tl.constexpr,
     ):
+        """BV-Tiled Exact Analytical Backward WKV7: zero register spilling even at head_dim=128 (14B scale).
+
+        Each program `(pid_bh, pid_v)` owns rows `offs_i = pid_v * BV .. (pid_v + 1) * BV - 1`
+        of `dstate (BV, N)` and `s_prev (BV, N)` (<= 128 FP32 registers/thread, zero s_curr matrix!).
+        Writes its partial `(N,)` reductions into per-vtile buffer slice `pid_v * stride_vt_b`,
+        summed cleanly in PyTorch for 100% deterministic gradients (zero non-deterministic atomics).
+        """
         pid_bh = tl.program_id(0)
+        pid_v = tl.program_id(1)
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = tl.arange(0, N)
+        offs_i = pid_v * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         if HAS_DSF:
             dsf_base = DSF_ptr + b * stride_s0_b + h * stride_s0_h
             dstate = tl.load(dsf_base + offs_i[:, None] * N + offs_j[None, :]).to(tl.float32)
         else:
-            dstate = tl.zeros((N, N), dtype=tl.float32)
+            dstate = tl.zeros((BV, N), dtype=tl.float32)
 
         if HAS_RK:
             rk = tl.load(RK_ptr + h * stride_rk_h + offs_j).to(tl.float32)
-            drk_acc = tl.zeros((N,), dtype=tl.float32)
         else:
             rk = tl.zeros((N,), dtype=tl.float32)
-            drk_acc = tl.zeros((N,), dtype=tl.float32)
+        drk_acc = tl.zeros((N,), dtype=tl.float32)
 
         base_bh = b * stride_rb + h * stride_rh
+        out_part_base = pid_v * stride_vt_b + base_bh
 
         for c_rev in range(0, NUM_CHUNKS):
             c_idx = NUM_CHUNKS - 1 - c_rev
@@ -461,46 +509,51 @@ def _ensure_triton_kernels():
                 s_prev = tl.load(chk_base + offs_i[:, None] * N + offs_j[None, :]).to(tl.float32)
                 for tau_step in range(s_start, step_target):
                     tau = (T - 1 - tau_step) if REVERSE else tau_step
-                    po = base_bh + tau * stride_rt + offs_j
-                    wt_r = tl.load(W_ptr + po).to(tl.float32)
-                    kt_r = tl.load(K_ptr + po).to(tl.float32)
-                    vt_r = tl.load(V_ptr + po).to(tl.float32)
-                    at_r = tl.load(A_ptr + po).to(tl.float32)
-                    bt_r = tl.load(B_ptr + po).to(tl.float32)
+                    po_j = base_bh + tau * stride_rt + offs_j
+                    po_i = base_bh + tau * stride_rt + offs_i
+                    wt_r = tl.load(W_ptr + po_j).to(tl.float32)
+                    kt_r = tl.load(K_ptr + po_j).to(tl.float32)
+                    vt_r = tl.load(V_ptr + po_i).to(tl.float32)
+                    at_r = tl.load(A_ptr + po_j).to(tl.float32)
+                    bt_r = tl.load(B_ptr + po_j).to(tl.float32)
                     wd_r = tl.exp(tl.minimum(tl.maximum(wt_r, -30.0), 0.0))
                     sa_r = tl.sum(s_prev * at_r[None, :], axis=1)
                     s_prev = s_prev * wd_r[None, :] + sa_r[:, None] * bt_r[None, :] + vt_r[:, None] * kt_r[None, :]
 
                 t_target = (T - 1 - step_target) if REVERSE else step_target
-                po_t = base_bh + t_target * stride_rt + offs_j
-                rt = tl.load(R_ptr + po_t).to(tl.float32)
-                wt = tl.load(W_ptr + po_t).to(tl.float32)
-                kt = tl.load(K_ptr + po_t).to(tl.float32)
-                vt = tl.load(V_ptr + po_t).to(tl.float32)
-                at = tl.load(A_ptr + po_t).to(tl.float32)
-                bt = tl.load(B_ptr + po_t).to(tl.float32)
-                dyt = tl.load(DY_ptr + base_bh + t_target * stride_rt + offs_i).to(tl.float32)
+                po_tj = base_bh + t_target * stride_rt + offs_j
+                po_ti = base_bh + t_target * stride_rt + offs_i
+                rt = tl.load(R_ptr + po_tj).to(tl.float32)
+                wt = tl.load(W_ptr + po_tj).to(tl.float32)
+                kt = tl.load(K_ptr + po_tj).to(tl.float32)
+                vt = tl.load(V_ptr + po_ti).to(tl.float32)
+                at = tl.load(A_ptr + po_tj).to(tl.float32)
+                bt = tl.load(B_ptr + po_tj).to(tl.float32)
+                dyt = tl.load(DY_ptr + po_ti).to(tl.float32)
 
                 w_clamped = tl.minimum(tl.maximum(wt, -30.0), 0.0)
                 w_decay = tl.exp(w_clamped)
                 w_mask = ((wt > -30.0) & (wt < 0.0)).to(tl.float32)
 
                 sa = tl.sum(s_prev * at[None, :], axis=1)
-                s_curr = s_prev * w_decay[None, :] + sa[:, None] * bt[None, :] + vt[:, None] * kt[None, :]
+
+                # Algebraic factorization of sum_i(s_curr[i, j] * dyt[i]) avoids holding s_curr (BV, N)!
+                s_dy = tl.sum(s_prev * dyt[:, None], axis=0)
+                sa_dy = tl.sum(sa * dyt, axis=0)
+                v_dy = tl.sum(vt * dyt, axis=0)
+                drt = w_decay * s_dy + bt * sa_dy + kt * v_dy
 
                 dstate = dstate + dyt[:, None] * rt[None, :]
-                drt = tl.sum(s_curr * dyt[:, None], axis=0)
 
                 if HAS_RK:
                     bonus_scalar = tl.sum(rt * kt * rk, axis=0)
-                    dbonus = tl.sum(dyt * vt, axis=0)
-                    drt = drt + dbonus * (kt * rk)
-                    dkt_bonus = dbonus * (rt * rk)
-                    drk_acc = drk_acc + dbonus * (rt * kt)
+                    drt = drt + v_dy * (kt * rk)
+                    dkt_bonus = v_dy * (rt * rk)
+                    drk_acc = drk_acc + v_dy * (rt * kt)
                     dvt_bonus = dyt * bonus_scalar
                 else:
                     dkt_bonus = tl.zeros((N,), dtype=tl.float32)
-                    dvt_bonus = tl.zeros((N,), dtype=tl.float32)
+                    dvt_bonus = tl.zeros((BV,), dtype=tl.float32)
 
                 dvt = tl.sum(dstate * kt[None, :], axis=1) + dvt_bonus
                 dkt = tl.sum(dstate * vt[:, None], axis=0) + dkt_bonus
@@ -512,15 +565,18 @@ def _ensure_triton_kernels():
 
                 dstate = dstate * w_decay[None, :] + dsa[:, None] * at[None, :]
 
-                tl.store(DR_ptr + po_t, drt)
-                tl.store(DW_ptr + po_t, dwt)
-                tl.store(DK_ptr + po_t, dkt)
-                tl.store(DV_ptr + po_t, dvt)
-                tl.store(DA_ptr + po_t, dat)
-                tl.store(DB_ptr + po_t, dbt)
+                # Row-disjoint store for dV
+                tl.store(DV_ptr + po_ti, dvt)
+                # Per-vtile partial stores for column gradients (deterministic sum over pid_v)
+                po_part_j = out_part_base + t_target * stride_rt + offs_j
+                tl.store(DR_ptr + po_part_j, drt)
+                tl.store(DW_ptr + po_part_j, dwt)
+                tl.store(DK_ptr + po_part_j, dkt)
+                tl.store(DA_ptr + po_part_j, dat)
+                tl.store(DB_ptr + po_part_j, dbt)
 
         if HAS_RK:
-            tl.store(DRK_ptr + b * (H * N) + h * N + offs_j, drk_acc)
+            tl.store(DRK_ptr + (pid_v * (tl.num_programs(0) * N)) + pid_bh * N + offs_j, drk_acc)
 
         if SAVE_DS0:
             ds0_base = DS0_ptr + b * stride_s0_b + h * stride_s0_h
@@ -544,20 +600,24 @@ def triton_fused_bidir_param_wkv7(
     k_a: Any,
     r_k: Any,
     w_bwd_delta: Any,
-    mix_bwd: float,
+    mix_bwd_raw: Any,
 ) -> Any:
-    """Zero-copy single-launch Bidirectional WKV7 with in-register kk/k_eff/a/b/decay fusion (inference fast path)."""
+    """Zero-copy single-launch Bidirectional WKV7 with in-register fusion & GPU-resident mix scalar."""
     import torch
 
     _, _, bidir_k, _ = _ensure_triton_kernels()
     bsz, seq_len, n_heads, head_dim = r.shape
-    bv = 32 if head_dim >= 32 else head_dim
+    bv = _select_bv(head_dim, for_backward=False)
     y = torch.empty((bsz, seq_len, n_heads, head_dim), device=r.device, dtype=r.dtype)
 
     kk_c = k_k.reshape(n_heads, head_dim).contiguous()
     ka_c = k_a.reshape(n_heads, head_dim).contiguous()
     rk_c = r_k.reshape(n_heads, head_dim).contiguous()
     wd_c = w_bwd_delta.reshape(n_heads, head_dim).contiguous()
+    if not torch.is_tensor(mix_bwd_raw):
+        mix_t = torch.tensor(float(mix_bwd_raw), device=r.device, dtype=torch.float32)
+    else:
+        mix_t = mix_bwd_raw.contiguous()
 
     grid = (bsz * n_heads, head_dim // bv)
     bidir_k[grid](
@@ -570,6 +630,7 @@ def triton_fused_bidir_param_wkv7(
         ka_c,
         rk_c,
         wd_c,
+        mix_t,
         y,
         r.stride(0),
         r.stride(1),
@@ -595,7 +656,6 @@ def triton_fused_bidir_param_wkv7(
         y.stride(1),
         y.stride(2),
         y.stride(3),
-        float(mix_bwd),
         seq_len,
         n_heads,
         N=head_dim,
@@ -617,14 +677,14 @@ def triton_fused_causal_param_wkv7(
     initial_state: Optional[Any] = None,
     output_final_state: bool = False,
     out_inplace: Optional[Any] = None,
-    res_scale: float = 1.0,
+    res_scale: Any = 1.0,
 ) -> Tuple[Any, Optional[Any]]:
-    """Zero-copy Causal Temporal WKV7 with in-register kk/k_eff/a/b/decay fusion & optional in-place residual add."""
+    """Zero-copy Causal Temporal WKV7 with in-register fusion & GPU-resident res_scale scalar."""
     import torch
 
     _, _, _, causal_k = _ensure_triton_kernels()
     bsz, seq_len, n_heads, head_dim = r.shape
-    bv = 32 if head_dim >= 32 else head_dim
+    bv = _select_bv(head_dim, for_backward=False)
 
     add_to_y = out_inplace is not None
     y = out_inplace if add_to_y else torch.empty((bsz, seq_len, n_heads, head_dim), device=r.device, dtype=r.dtype)
@@ -644,6 +704,10 @@ def triton_fused_causal_param_wkv7(
     kk_c = k_k.reshape(n_heads, head_dim).contiguous()
     ka_c = k_a.reshape(n_heads, head_dim).contiguous()
     rk_c = r_k.reshape(n_heads, head_dim).contiguous()
+    if not torch.is_tensor(res_scale):
+        res_t = torch.tensor(float(res_scale), device=r.device, dtype=torch.float32)
+    else:
+        res_t = res_scale.contiguous()
 
     grid = (bsz * n_heads, head_dim // bv)
     causal_k[grid](
@@ -656,6 +720,7 @@ def triton_fused_causal_param_wkv7(
         ka_c,
         rk_c,
         s0_c,
+        res_t,
         y,
         sf,
         r.stride(0),
@@ -684,7 +749,6 @@ def triton_fused_causal_param_wkv7(
         y.stride(3),
         s0_c.stride(0) if has_s0 else (sf.stride(0) if output_final_state else 0),
         s0_c.stride(1) if has_s0 else (sf.stride(1) if output_final_state else 0),
-        float(res_scale),
         seq_len,
         n_heads,
         HAS_S0=has_s0,
@@ -708,11 +772,12 @@ def triton_fused_wkv7(
     initial_state: Optional[Any] = None,
     output_final_state: bool = True,
     reverse: bool = False,
-    chunk_size: int = 16,
+    chunk_size: Optional[int] = None,
 ) -> Tuple[Any, Optional[Any]]:
-    """Invoke num_warps=1 BV-tiled zero-copy strided fused Triton WKV7 kernel (exact autograd backward)."""
+    """Invoke num_warps=1 BV-tiled zero-copy strided fused Triton WKV7 kernel (exact BV-tiled backward)."""
     import torch
 
+    eff_chunk_size = chunk_size if chunk_size is not None else (32 if int(r.shape[1]) >= 32 else 16)
     fwd_k, bwd_k, _, _ = _ensure_triton_kernels()
 
     class _FusedTritonWKV7Fn(torch.autograd.Function):
@@ -749,8 +814,8 @@ def triton_fused_wkv7(
                 a_c = a_in.contiguous()
                 b_c = b_in.contiguous()
 
-            bv = 32 if head_dim >= 32 else head_dim
-            num_chunks = (seq_len + chunk_size - 1) // chunk_size
+            bv_fwd = _select_bv(head_dim, for_backward=False)
+            num_chunks = (seq_len + eff_chunk_size - 1) // eff_chunk_size
 
             y = torch.empty(
                 (bsz, seq_len, n_heads, head_dim),
@@ -780,7 +845,7 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
 
-            grid = (bsz * n_heads, head_dim // bv)
+            grid = (bsz * n_heads, head_dim // bv_fwd)
             fwd_k[grid](
                 r_c,
                 w_c,
@@ -822,9 +887,9 @@ def triton_fused_wkv7(
                 SAVE_SF=output_final_state,
                 SAVE_CHK=need_bwd,
                 HAS_RK=has_rk,
-                CHUNK_SIZE=chunk_size,
+                CHUNK_SIZE=eff_chunk_size,
                 N=head_dim,
-                BV=bv,
+                BV=bv_fwd,
                 num_warps=1,
             )
 
@@ -842,6 +907,8 @@ def triton_fused_wkv7(
         def backward(ctx, dy_in: torch.Tensor, dsf_in: Optional[torch.Tensor]):
             r_c, w_c, k_c, v_c, a_c, b_c, rk_c, schk = ctx.saved_tensors
             bsz, seq_len, n_heads, head_dim = r_c.shape
+            bv_bwd = _select_bv(head_dim, for_backward=True)
+            num_vtiles = head_dim // bv_bwd
 
             dy_c = dy_in.to(dtype=torch.float32).contiguous()
             has_dsf = dsf_in is not None
@@ -851,14 +918,16 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
 
-            dr = torch.empty_like(dy_c)
-            dw = torch.empty_like(dy_c)
-            dk = torch.empty_like(dy_c)
+            part_shape = (num_vtiles, bsz, seq_len, n_heads, head_dim)
+            dr_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
+            dw_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
+            dk_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
+            da_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
+            db_part = torch.empty(part_shape, device=r_c.device, dtype=torch.float32)
             dv = torch.empty_like(dy_c)
-            da = torch.empty_like(dy_c)
-            db = torch.empty_like(dy_c)
-            drk_b = (
-                torch.empty((bsz, n_heads, head_dim), device=r_c.device, dtype=torch.float32)
+
+            drk_part = (
+                torch.empty((num_vtiles, bsz * n_heads, head_dim), device=r_c.device, dtype=torch.float32)
                 if ctx.has_rk
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
@@ -869,7 +938,7 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
 
-            grid = (bsz * n_heads,)
+            grid = (bsz * n_heads, num_vtiles)
             bwd_k[grid](
                 r_c,
                 w_c,
@@ -881,17 +950,18 @@ def triton_fused_wkv7(
                 schk,
                 dy_c,
                 dsf_c,
-                dr,
-                dw,
-                dk,
+                dr_part,
+                dw_part,
+                dk_part,
                 dv,
-                da,
-                db,
-                drk_b,
+                da_part,
+                db_part,
+                drk_part,
                 ds0,
                 r_c.stride(0),
                 r_c.stride(1),
                 r_c.stride(2),
+                dr_part.stride(0),
                 rk_c.stride(0) if ctx.has_rk else 0,
                 ds0.stride(0) if save_ds0 else (dsf_c.stride(0) if has_dsf else 0),
                 ds0.stride(1) if save_ds0 else (dsf_c.stride(1) if has_dsf else 0),
@@ -905,20 +975,38 @@ def triton_fused_wkv7(
                 HAS_DSF=has_dsf,
                 SAVE_DS0=save_ds0,
                 HAS_RK=ctx.has_rk,
-                CHUNK_SIZE=chunk_size,
+                CHUNK_SIZE=eff_chunk_size,
                 N=head_dim,
+                BV=bv_bwd,
                 num_warps=1,
             )
 
             dt = ctx.orig_dtype
-            drk = drk_b.sum(dim=0).to(dtype=dt) if ctx.has_rk else None
+            if num_vtiles == 1:
+                dr = dr_part[0].to(dtype=dt)
+                dw = dw_part[0].to(dtype=dt)
+                dk = dk_part[0].to(dtype=dt)
+                da = da_part[0].to(dtype=dt)
+                db = db_part[0].to(dtype=dt)
+            else:
+                dr = dr_part.sum(dim=0).to(dtype=dt)
+                dw = dw_part.sum(dim=0).to(dtype=dt)
+                dk = dk_part.sum(dim=0).to(dtype=dt)
+                da = da_part.sum(dim=0).to(dtype=dt)
+                db = db_part.sum(dim=0).to(dtype=dt)
+
+            drk = (
+                drk_part.sum(dim=0).view(bsz, n_heads, head_dim).sum(dim=0).to(dtype=dt)
+                if ctx.has_rk
+                else None
+            )
             return (
-                dr.to(dtype=dt),
-                dw.to(dtype=dt),
-                dk.to(dtype=dt),
+                dr,
+                dw,
+                dk,
                 dv.to(dtype=dt),
-                da.to(dtype=dt),
-                db.to(dtype=dt),
+                da,
+                db,
                 drk,
                 ds0 if save_ds0 else None,
             )

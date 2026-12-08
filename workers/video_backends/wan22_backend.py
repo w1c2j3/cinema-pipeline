@@ -55,12 +55,15 @@ class Wan22VideoBackend:
         self.dtype: Any = None
 
     def load(self, device: Any, dtype: Any) -> Dict[str, Any]:
+        import torch
+
         self.device = device
-        self.dtype = dtype
+        eff_dtype = torch.bfloat16 if self.config.bf16_locked else dtype
+        self.dtype = eff_dtype
         self.pipe = load_wan22_i2v_pipeline(
             self.config.model_id,
             device=device,
-            dtype=dtype,
+            dtype=eff_dtype,
             init_from_config=self.config.init_from_config,
         )
         self.pipe.set_progress_bar_config(disable=True)

@@ -68,7 +68,11 @@ class RWKVVideoConfig(BaseModel):
     )
     preserve_3d_rope: bool = Field(
         default=True,
-        description="Apply Wan 2.2 3D Axial RoPE (rotary_emb) to RWKV-7 r/k before WKV7.",
+        description="Apply Wan 2.2 3D Axial RoPE (rotary_emb) to spatial RWKV-7 r/k before WKV7.",
+    )
+    temporal_use_rope: bool = Field(
+        default=False,
+        description="Apply chunk-local RoPE to temporal WKV7; keep False when streaming states to avoid phase resets.",
     )
     enable_3d_token_shift: bool = Field(
         default=True,
@@ -81,6 +85,28 @@ class RWKVVideoConfig(BaseModel):
     enable_temporal_state_passing: bool = Field(
         default=True,
         description="Expose constant-size FP32 WKV7 temporal state for drift-free multi-chunk streaming.",
+    )
+    temporal_grid_max_h: int = Field(
+        default=64,
+        ge=1,
+        le=256,
+        description="Optional explicit cap on pooled spatial height for Temporal WKV7 state.",
+    )
+    temporal_grid_max_w: int = Field(
+        default=64,
+        ge=1,
+        le=256,
+        description="Optional explicit cap on pooled spatial width for Temporal WKV7 state.",
+    )
+    temporal_max_state_mb_per_layer: float = Field(
+        default=256.0,
+        ge=1.0,
+        le=4096.0,
+        description="Auto-pools Temporal WKV7 spatial grid only when per-layer FP32 state exceeds this MB budget (keeps 5B 480p unpooled zero-copy while capping 14B 720p from 8.8GB/layer -> <=256MB/layer).",
+    )
+    offload_state_to_cpu: bool = Field(
+        default=True,
+        description="Offload RWKVStateBank tensors to pinned CPU RAM between clips/experts to save GPU VRAM.",
     )
     base_model_id: str = Field(default="Wan-AI/Wan2.2-I2V-A14B-Diffusers")
     native_fps: int = Field(default=16, ge=8, le=60)

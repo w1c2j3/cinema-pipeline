@@ -1,9 +1,15 @@
-"""Shared Diffusers loaders supporting SDXL, FLUX.1-Kontext, Wan 2.2 (5B & A14B)."""
+"""Shared Diffusers loaders supporting SDXL, FLUX.1-Kontext, and Wan 2.2 (5B & A14B MoE).
+
+Includes selective component loaders (`load_wan22_encoders_only`, `load_wan22_single_expert`)
+so latent pre-encoding loads ~12 GB instead of 69 GB, and single-expert RWKV distillation
+loads ~28.5 GB instead of 69 GB!
+"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any, Dict, Tuple
 
 
 def detect_image_pipeline_kind(model_id: str) -> str:
@@ -27,6 +33,52 @@ def detect_wan_native_fps(model_id: str) -> int:
     if "a14b" in low or "14b" in low:
         return 16
     return 24
+
+
+def inspect_wan22_pipeline_metadata(model_id: str) -> Dict[str, Any]:
+    """Read `model_index.json` and `scheduler_config.json` without loading 69GB weights into RAM/VRAM."""
+    model_dir = Path(model_id)
+    has_dual_moe = (model_dir / "transformer_2").exists()
+    boundary_ratio = 0.90 if has_dual_moe else 0.50
+    expand_timesteps = False
+    has_image_encoder = False
+    flow_shift = 3.0
+
+    idx_path = model_dir / "model_index.json"
+    if idx_path.exists():
+        try:
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+            has_dual_moe = bool(idx_data.get("transformer_2") and idx_data["transformer_2"][0] is not None) or has_dual_moe
+            if idx_data.get("boundary_ratio") is not None:
+                boundary_ratio = float(idx_data["boundary_ratio"])
+            if idx_data.get("expand_timesteps") is not None:
+                expand_timesteps = bool(idx_data["expand_timesteps"])
+            ie = idx_data.get("image_encoder")
+            has_image_encoder = bool(isinstance(ie, list) and len(ie) > 0 and ie[0] is not None)
+        except Exception:
+            pass
+    elif "a14b" in model_id.lower() or "14b" in model_id.lower():
+        has_dual_moe = True
+        boundary_ratio = 0.90
+    elif "ti2v-5b" in model_id.lower():
+        expand_timesteps = True
+
+    sched_path = model_dir / "scheduler" / "scheduler_config.json"
+    if sched_path.exists():
+        try:
+            s_data = json.loads(sched_path.read_text(encoding="utf-8"))
+            if s_data.get("flow_shift") is not None:
+                flow_shift = float(s_data["flow_shift"])
+        except Exception:
+            pass
+
+    return {
+        "has_dual_moe": has_dual_moe,
+        "boundary_ratio": boundary_ratio,
+        "expand_timesteps": expand_timesteps,
+        "has_image_encoder": has_image_encoder,
+        "flow_shift": flow_shift,
+    }
 
 
 def load_flux_kontext_pipeline(model_id: str, device, dtype):
@@ -89,8 +141,130 @@ def load_sdxl_pipeline(model_id: str, device, dtype, init_from_config: bool = Fa
     )
 
 
+def load_wan22_encoders_only(
+    model_id: str,
+    device: Any,
+    dtype: Any,
+    init_from_config: bool = False,
+) -> Dict[str, Any]:
+    """Load ONLY 3D-VAE (FP32) + UMT5 text_encoder + tokenizer (~12 GB instead of 69 GB!)."""
+    import torch
+    from diffusers import AutoencoderKLWan
+    from transformers import T5TokenizerFast, UMT5Config, UMT5EncoderModel
+
+    meta = inspect_wan22_pipeline_metadata(model_id)
+    is_local = Path(model_id).exists()
+
+    if not init_from_config:
+        vae = AutoencoderKLWan.from_pretrained(
+            model_id,
+            subfolder="vae",
+            torch_dtype=torch.float32,
+            local_files_only=is_local,
+        ).to(device=device, dtype=torch.float32).eval()
+        tok = T5TokenizerFast.from_pretrained(
+            model_id,
+            subfolder="tokenizer",
+            local_files_only=is_local,
+        )
+        t_enc = UMT5EncoderModel.from_pretrained(
+            model_id,
+            subfolder="text_encoder",
+            torch_dtype=dtype,
+            local_files_only=is_local,
+        ).to(device=device, dtype=dtype).eval()
+
+        img_enc = None
+        img_proc = None
+        if meta["has_image_encoder"]:
+            try:
+                from transformers import CLIPImageProcessor, CLIPVisionModelWithProjection
+
+                img_proc = CLIPImageProcessor.from_pretrained(
+                    model_id, subfolder="image_processor", local_files_only=is_local
+                )
+                img_enc = CLIPVisionModelWithProjection.from_pretrained(
+                    model_id, subfolder="image_encoder", torch_dtype=dtype, local_files_only=is_local
+                ).to(device=device, dtype=dtype).eval()
+            except Exception:
+                img_enc = None
+                img_proc = None
+
+        return {
+            "vae": vae,
+            "text_encoder": t_enc,
+            "tokenizer": tok,
+            "image_encoder": img_enc,
+            "image_processor": img_proc,
+            "meta": meta,
+        }
+
+    model_dir = Path(model_id)
+    tok = T5TokenizerFast.from_pretrained(str(model_dir / "tokenizer"))
+    with torch.device(device):
+        t_enc = UMT5EncoderModel(UMT5Config.from_pretrained(str(model_dir / "text_encoder"))).to(
+            device=device, dtype=dtype
+        ).eval()
+        vae = AutoencoderKLWan.from_config(AutoencoderKLWan.load_config(str(model_dir / "vae"))).to(
+            device=device, dtype=torch.float32
+        ).eval()
+    return {
+        "vae": vae,
+        "text_encoder": t_enc,
+        "tokenizer": tok,
+        "image_encoder": None,
+        "image_processor": None,
+        "meta": meta,
+    }
+
+
+def load_wan22_single_expert(
+    model_id: str,
+    target_expert: str,
+    device: Any,
+    dtype: Any,
+    init_from_config: bool = False,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Load ONLY the requested WanTransformer3DModel (`transformer` or `transformer_2`, ~28.5 GB vs 69 GB!)."""
+    import torch
+    from diffusers import WanTransformer3DModel
+
+    if target_expert not in ("transformer", "transformer_2"):
+        raise ValueError(f"target_expert must be 'transformer' or 'transformer_2', got '{target_expert}'")
+
+    meta = inspect_wan22_pipeline_metadata(model_id)
+    is_local = Path(model_id).exists()
+
+    if not init_from_config:
+        if is_local and not (Path(model_id) / target_expert).exists():
+            raise ValueError(
+                f"Model directory '{model_id}' has no '{target_expert}' subfolder (has_dual_moe={meta['has_dual_moe']})."
+            )
+        trans = WanTransformer3DModel.from_pretrained(
+            model_id,
+            subfolder=target_expert,
+            torch_dtype=dtype,
+            local_files_only=is_local,
+        ).to(device=device, dtype=dtype)
+        return trans, meta
+
+    sub_dir = Path(model_id) / target_expert
+    if not sub_dir.exists():
+        sub_dir = Path(model_id) / "transformer"
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with torch.device(device):
+            trans = WanTransformer3DModel.from_config(WanTransformer3DModel.load_config(str(sub_dir))).to(
+                device=device, dtype=dtype
+            )
+    finally:
+        torch.set_default_dtype(prev_dtype)
+    return trans, meta
+
+
 def load_wan22_i2v_pipeline(model_id: str, device, dtype, init_from_config: bool = False):
-    """Load WanImageToVideoPipeline compatible with Wan2.2-TI2V-5B-Diffusers (expand_timesteps=True)."""
+    """Load full WanImageToVideoPipeline for inference (supports TI2V-5B & Dual-Expert MoE I2V-A14B)."""
     import torch
     from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
     from transformers import T5TokenizerFast, UMT5Config, UMT5EncoderModel
@@ -112,6 +286,7 @@ def load_wan22_i2v_pipeline(model_id: str, device, dtype, init_from_config: bool
         return pipe.to(device)
 
     model_dir = Path(model_id)
+    meta = inspect_wan22_pipeline_metadata(model_id)
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
@@ -124,19 +299,28 @@ def load_wan22_i2v_pipeline(model_id: str, device, dtype, init_from_config: bool
                 device=device, dtype=dtype
             )
             vae = AutoencoderKLWan.from_config(AutoencoderKLWan.load_config(str(model_dir / "vae"))).to(
-                device=device, dtype=dtype
+                device=device, dtype=torch.float32
             )
             trans = WanTransformer3DModel.from_config(
                 WanTransformer3DModel.load_config(str(model_dir / "transformer"))
             ).to(device=device, dtype=dtype)
+            trans_2 = None
+            if (model_dir / "transformer_2").exists():
+                trans_2 = WanTransformer3DModel.from_config(
+                    WanTransformer3DModel.load_config(str(model_dir / "transformer_2"))
+                ).to(device=device, dtype=dtype)
     finally:
         torch.set_default_dtype(prev_dtype)
 
-    return WanImageToVideoPipeline(
-        tokenizer=tok,
-        text_encoder=t_enc,
-        vae=vae,
-        transformer=trans,
-        scheduler=sched,
-        expand_timesteps=True,
-    )
+    pipe_kwargs: Dict[str, Any] = {
+        "tokenizer": tok,
+        "text_encoder": t_enc,
+        "vae": vae,
+        "transformer": trans,
+        "scheduler": sched,
+        "expand_timesteps": meta["expand_timesteps"],
+    }
+    if trans_2 is not None:
+        pipe_kwargs["transformer_2"] = trans_2
+        pipe_kwargs["boundary_ratio"] = meta["boundary_ratio"]
+    return WanImageToVideoPipeline(**pipe_kwargs)

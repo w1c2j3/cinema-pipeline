@@ -1,9 +1,12 @@
-"""Offline 3D-VAE + UMT5 latent pre-encoder consuming `rwkv_datalake/manifest.jsonl`.
+"""Offline 3D-VAE + UMT5 (+ optional CLIP Vision) latent pre-encoder consuming `rwkv_datalake/manifest.jsonl`.
 
 Pre-encodes QC-passed video clips into cached `.pt` shards containing:
-    - `latent`: normalized Wan 2.2 3D-VAE latent [C, T_lat, H_lat, W_lat] (BF16)
-    - `first_frame_latent`: normalized I2V conditioning latent [C, 1, H_lat, W_lat] (BF16)
+    - `latent`: normalized Wan 2.2 3D-VAE video latent [C, T_lat, H_lat, W_lat] (BF16)
+    - `cond_latent`: exact Diffusers Wan I2V 3D-VAE condition latent of `[first_frame_rgb, zeros...]`
+      [C, T_lat, H_lat, W_lat] (BF16) — eliminates train/inference I2V conditioning mismatch!
+    - `first_frame_latent`: normalized single-frame latent [C, 1, H_lat, W_lat] (BF16, for TI2V-5B)
     - `prompt_embeds`: UMT5 text embeddings [L_txt, D_txt] (BF16)
+    - `image_embeds`: optional CLIP Vision first-frame embeddings if pipeline has `image_encoder`
     - `meta`: shot_id, prompt, resolution, num_frames
 
 Supports single-GPU or multi-GPU `torchrun` execution on both CUDA (4x RTX PRO 6000)
@@ -32,6 +35,8 @@ def load_manifest_rows(manifest_path: Path | str) -> List[Dict[str, Any]]:
         if not line.strip():
             continue
         rec = json.loads(line)
+        if rec.get("qc_passed") is False:
+            continue
         clip = rec.get("clip_path") or rec.get("video")
         if clip:
             rows.append(
@@ -46,6 +51,65 @@ def load_manifest_rows(manifest_path: Path | str) -> List[Dict[str, Any]]:
     return rows
 
 
+def _read_bounded_frames(clip_path: Path, max_frames: int):
+    """Stream at most `max_frames` frames from disk without decoding entire long videos into RAM."""
+    import imageio.v3 as iio
+    import numpy as np
+
+    frames_list = []
+    try:
+        for frame in iio.imiter(str(clip_path)):
+            frames_list.append(np.asarray(frame)[..., :3])
+            if len(frames_list) >= max_frames:
+                break
+    except Exception:
+        raw = iio.imread(str(clip_path))
+        arr = np.asarray(raw)
+        if arr.ndim == 3:
+            arr = arr[None, ...]
+        frames_list = [arr[i, ..., :3] for i in range(min(len(arr), max_frames))]
+
+    if not frames_list:
+        return None
+    if len(frames_list) < max_frames:
+        last = frames_list[-1]
+        frames_list.extend([last] * (max_frames - len(frames_list)))
+    return np.stack(frames_list[:max_frames], axis=0)
+
+
+def _resize_preserve_aspect_center_crop(frames_tchw, target_h: int, target_w: int):
+    """Resize preserving aspect ratio + center crop so characters/props are never geometrically squashed."""
+    import torch.nn.functional as F
+
+    _, _, src_h, src_w = frames_tchw.shape
+    if src_h == target_h and src_w == target_w:
+        return frames_tchw
+    scale = max(target_h / max(1, src_h), target_w / max(1, src_w))
+    new_h = max(target_h, int(round(src_h * scale)))
+    new_w = max(target_w, int(round(src_w * scale)))
+    resized = F.interpolate(frames_tchw, size=(new_h, new_w), mode="bilinear", align_corners=False)
+    top = max(0, (new_h - target_h) // 2)
+    left = max(0, (new_w - target_w) // 2)
+    return resized[:, :, top : top + target_h, left : left + target_w]
+
+
+def encode_video_i2v_latents(vae: Any, vid_bcthw: Any, mean_t: Any, std_t: Any):
+    """Encode `(latent, cond_latent, first_frame_latent)` matching Diffusers WanImageToVideoPipeline."""
+    import torch
+
+    lat = vae.encode(vid_bcthw).latent_dist.mode()
+    # Full 3D-VAE conditioning video: [first_frame_rgb, zeros_{T-1}]
+    vid_cond = torch.cat([vid_bcthw[:, :, :1, :, :], torch.zeros_like(vid_bcthw[:, :, 1:, :, :])], dim=2)
+    cond_lat = vae.encode(vid_cond).latent_dist.mode()
+    first_lat = vae.encode(vid_bcthw[:, :, :1, :, :]).latent_dist.mode()
+
+    if mean_t is not None and std_t is not None:
+        lat = (lat - mean_t) / std_t
+        cond_lat = (cond_lat - mean_t) / std_t
+        first_lat = (first_lat - mean_t) / std_t
+    return lat, cond_lat, first_lat
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pre-encode RWKV DataLake clips with frozen Wan 2.2 3D-VAE + UMT5")
     parser.add_argument("--model-id", default=str(Path.home() / "cinema-models" / "wan2.2-i2v-a14b"))
@@ -54,16 +118,15 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--max-frames", type=int, default=49)
+    parser.add_argument("--min-qc-score", type=float, default=0.70)
     parser.add_argument("--init-from-config", action="store_true")
     args = parser.parse_args()
 
-    import imageio.v3 as iio
-    import numpy as np
+    from PIL import Image
     import torch
     import torch.distributed as dist
-    import torch.nn.functional as F
 
-    from workers.model_loader import load_wan22_i2v_pipeline
+    from workers.model_loader import load_wan22_encoders_only
     from workers.video_backends.base import snap_4k_plus_1_frames
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -77,27 +140,25 @@ def main() -> None:
     device = torch.device(f"cuda:{local_rank}")
     dtype = torch.bfloat16
 
-    rows = load_manifest_rows(args.manifest)
+    rows = [r for r in load_manifest_rows(args.manifest) if r["qc_score"] >= args.min_qc_score]
     if not rows:
-        raise RuntimeError(f"No clips found in {args.manifest}")
+        raise RuntimeError(f"No QC-eligible clips found in {args.manifest}")
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     target_frames = snap_4k_plus_1_frames(args.max_frames, min_frames=17, max_frames=args.max_frames)
 
-    pipe = load_wan22_i2v_pipeline(
+    enc_bundle = load_wan22_encoders_only(
         str(Path(args.model_id).expanduser()),
         device=device,
         dtype=dtype,
         init_from_config=args.init_from_config,
     )
-    vae = pipe.vae.to(device=device, dtype=torch.float32).eval()
-    text_encoder = pipe.text_encoder.to(device=device, dtype=dtype).eval()
-    tokenizer = pipe.tokenizer
-    del pipe.transformer
-    if hasattr(pipe, "transformer_2"):
-        del pipe.transformer_2
-    torch.cuda.empty_cache()
+    vae = enc_bundle["vae"]
+    text_encoder = enc_bundle["text_encoder"]
+    tokenizer = enc_bundle["tokenizer"]
+    image_encoder = enc_bundle["image_encoder"]
+    image_processor = enc_bundle["image_processor"]
 
     latents_mean = getattr(vae.config, "latents_mean", None)
     latents_std = getattr(vae.config, "latents_std", None)
@@ -121,21 +182,15 @@ def main() -> None:
             clip_p = Path(row["clip_path"])
             if not clip_p.exists():
                 continue
-            frames = iio.imread(str(clip_p))
-            frames = frames[:target_frames]
-            if len(frames) < target_frames and len(frames) > 0:
-                pad = np.repeat(frames[-1:], target_frames - len(frames), axis=0)
-                frames = np.concatenate([frames, pad], axis=0)
+            frames = _read_bounded_frames(clip_p, target_frames)
+            if frames is None:
+                continue
 
-            arr = torch.from_numpy(np.asarray(frames)).permute(0, 3, 1, 2).float() / 127.5 - 1.0
-            arr = F.interpolate(arr, size=(args.height, args.width), mode="bilinear", align_corners=False)
+            arr = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 127.5 - 1.0
+            arr = _resize_preserve_aspect_center_crop(arr, args.height, args.width)
             vid = arr.permute(1, 0, 2, 3).unsqueeze(0).to(device=device, dtype=torch.float32)
 
-            lat = vae.encode(vid).latent_dist.sample()
-            first_lat = vae.encode(vid[:, :, :1, :, :]).latent_dist.sample()
-            if mean_t is not None and std_t is not None:
-                lat = (lat - mean_t) / std_t
-                first_lat = (first_lat - mean_t) / std_t
+            lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
 
             tok = tokenizer(
                 row["prompt"],
@@ -146,22 +201,37 @@ def main() -> None:
             ).to(device)
             emb = text_encoder(tok.input_ids, tok.attention_mask)[0]
 
-            shard_path = out_dir / f"r{rank:02d}_{idx:05d}_{row['shot_id']}.pt"
-            torch.save(
-                {
-                    "latent": lat.squeeze(0).to(dtype=dtype).cpu(),
-                    "first_frame_latent": first_lat.squeeze(0).to(dtype=dtype).cpu(),
-                    "prompt_embeds": emb.squeeze(0).to(dtype=dtype).cpu(),
-                    "meta": {
-                        "shot_id": row["shot_id"],
-                        "prompt": row["prompt"],
-                        "width": args.width,
-                        "height": args.height,
-                        "num_frames": target_frames,
-                    },
+            img_emb_cpu = None
+            if image_encoder is not None and image_processor is not None:
+                first_rgb_u8 = ((arr[0].permute(1, 2, 0).clamp(-1.0, 1.0) + 1.0) * 127.5).to(torch.uint8).cpu().numpy()
+                pil_first = Image.fromarray(first_rgb_u8)
+                clip_in = image_processor(images=pil_first, return_tensors="pt").to(device=device, dtype=dtype)
+                clip_out = image_encoder(**clip_in, output_hidden_states=True)
+                img_feat = (
+                    clip_out.hidden_states[-2]
+                    if getattr(clip_out, "hidden_states", None)
+                    else clip_out[0]
+                )
+                img_emb_cpu = img_feat.squeeze(0).to(dtype=dtype).cpu()
+
+            shard_payload: Dict[str, Any] = {
+                "latent": lat.squeeze(0).to(dtype=dtype).cpu(),
+                "cond_latent": cond_lat.squeeze(0).to(dtype=dtype).cpu(),
+                "first_frame_latent": first_lat.squeeze(0).to(dtype=dtype).cpu(),
+                "prompt_embeds": emb.squeeze(0).to(dtype=dtype).cpu(),
+                "meta": {
+                    "shot_id": row["shot_id"],
+                    "prompt": row["prompt"],
+                    "width": args.width,
+                    "height": args.height,
+                    "num_frames": target_frames,
                 },
-                str(shard_path),
-            )
+            }
+            if img_emb_cpu is not None:
+                shard_payload["image_embeds"] = img_emb_cpu
+
+            shard_path = out_dir / f"r{rank:02d}_{idx:05d}_{row['shot_id']}.pt"
+            torch.save(shard_payload, str(shard_path))
             shard_records.append(
                 {
                     "shot_id": row["shot_id"],

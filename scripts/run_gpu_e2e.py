@@ -26,7 +26,11 @@ from training.dataset_builder import (
     build_wan22_video_dataset,
     export_rwkv_datalake_manifest,
 )
-from workers.gpu_runtime import generate_character_dataset_4gpu, render_storyboard_4gpu
+from workers.gpu_runtime import (
+    generate_character_dataset_4gpu,
+    render_storyboard_4gpu,
+    select_available_gpu_ids,
+)
 from workers.ipc_client import EngineIpcClient, EngineProcessManager
 from workers.model_loader import detect_image_pipeline_kind
 
@@ -75,13 +79,18 @@ def main() -> None:
         action="store_true",
         help="Opt-in legacy C++ Protobuf/SHM engine server (default: direct Python-native zero-PPM path).",
     )
+    parser.add_argument(
+        "--gpu-ids",
+        default="auto",
+        help="Comma-separated GPU IDs (e.g. '2') or 'auto' to pick GPUs with >=40GB free VRAM on shared servers.",
+    )
     parser.add_argument("--lora-steps", type=int, default=40)
     parser.add_argument("--lora-lr", type=float, default=6e-5)
     parser.add_argument("--train-batch-size", type=int, default=4)
-    parser.add_argument("--wan-lora-steps", type=int, default=8)
+    parser.add_argument("--wan-lora-steps", type=int, default=0, help="Opt-in Wan2.2 post-render LoRA self-training steps.")
     parser.add_argument("--wan-steps", type=int, default=20)
     parser.add_argument("--wan-max-frames", type=int, default=49)
-    parser.add_argument("--wan-batch-size", type=int, default=2)
+    parser.add_argument("--wan-batch-size", type=int, default=1)
     parser.add_argument("--wan-train-batch-size", type=int, default=2)
     parser.add_argument("--wan-train-frames", type=int, default=33)
     parser.add_argument("--init-from-config", action="store_true")
@@ -94,9 +103,13 @@ def main() -> None:
 
     import torch
 
-    num_gpus = torch.cuda.device_count()
-    if num_gpus < 1:
-        raise RuntimeError("No CUDA GPUs detected")
+    selected_gpu_ids = select_available_gpu_ids(args.gpu_ids, min_free_gb=40.0)
+    if not selected_gpu_ids:
+        raise RuntimeError("No CUDA/ROCm GPUs detected")
+    num_gpus = len(selected_gpu_ids)
+    child_env = os.environ.copy()
+    if "CUDA_VISIBLE_DEVICES" not in os.environ:
+        child_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected_gpu_ids)
 
     args.image_model = str(Path(args.image_model).expanduser())
     args.video_model = str(Path(args.video_model).expanduser())
@@ -196,6 +209,7 @@ def main() -> None:
                 steps=args.dataset_steps,
                 batch_size=args.dataset_batch_size,
                 init_from_config=args.init_from_config,
+                gpu_ids=selected_gpu_ids,
             )
             ds_perfs[cid] = c_ds_perf
 
@@ -226,7 +240,7 @@ def main() -> None:
             if args.init_from_config:
                 train_cmd.append("--init-from-config")
 
-            nccl_mode, _ = _run_torchrun_4gpu(train_cmd, os.environ.copy())
+            nccl_mode, _ = _run_torchrun_4gpu(train_cmd, child_env)
             c_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
             c_metrics["nccl_mode"] = nccl_mode
             lora_train_metrics[cid] = c_metrics
@@ -274,11 +288,11 @@ def main() -> None:
                 "engine_version": f"pytorch-{torch.__version__}",
                 "devices": [
                     {
-                        "logical_id": i,
-                        "name": torch.cuda.get_device_name(i),
-                        "total_vram_mb": int(torch.cuda.get_device_properties(i).total_memory // (1024 * 1024)),
+                        "logical_id": gid,
+                        "name": torch.cuda.get_device_name(gid),
+                        "total_vram_mb": int(torch.cuda.get_device_properties(gid).total_memory // (1024 * 1024)),
                     }
-                    for i in range(num_gpus)
+                    for gid in selected_gpu_ids
                 ],
             }
 
@@ -300,6 +314,7 @@ def main() -> None:
             rwkv_kernel=args.rwkv_kernel,
             compile_video=args.compile_video,
             keep_image_model_resident=args.keep_resident,
+            gpu_ids=selected_gpu_ids,
         )
         anim_post = master_project_video(
             storyboard=storyboard,
@@ -336,6 +351,7 @@ def main() -> None:
                 rwkv_kernel=args.rwkv_kernel,
                 compile_video=args.compile_video,
                 keep_image_model_resident=args.keep_resident,
+                gpu_ids=selected_gpu_ids,
             )
             final_post = master_project_video(
                 storyboard=storyboard,
@@ -360,7 +376,7 @@ def main() -> None:
                 out_dir=proj_dir / "training" / "wan22_dataset",
             )
 
-            if args.wan_lora_steps > 0 and not args.skip_wan_lora:
+            if args.wan_lora_steps > 0 and not args.skip_wan_lora and args.video_backend == "wan22":
                 wan_lora_out = assets_dir / "characters" / "lora_wan22_low_noise.safetensors"
                 wan_metrics_out = proj_dir / "training" / "wan22_training_metrics.json"
                 wan_cmd = [
@@ -388,7 +404,7 @@ def main() -> None:
                 ]
                 if args.init_from_config:
                     wan_cmd.append("--init-from-config")
-                _run_torchrun_4gpu(wan_cmd, os.environ.copy())
+                _run_torchrun_4gpu(wan_cmd, child_env)
                 wan_train_metrics = json.loads(wan_metrics_out.read_text(encoding="utf-8"))
 
     total_wall_sec = round(time.perf_counter() - t_total0, 2)

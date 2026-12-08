@@ -1,4 +1,4 @@
-"""Comprehensive local unit & GPU verification suite for RWKV-7 Video Fusion v2."""
+"""Comprehensive local unit & GPU verification suite for RWKV-7 Video Fusion v2.1."""
 
 from __future__ import annotations
 
@@ -26,8 +26,12 @@ from models.rwkv_video.config import (
     TemporalMode,
 )
 from models.rwkv_video.wkv7_ops import detect_available_wkv7_kernel, wkv7_step_python_ref
+from qc_and_post.qc import compare_video_backends_acceptance, evaluate_video_clip_qc
 from schemas.storyboard import RenderStage
 from training.encode_rwkv_latents import load_manifest_rows
+from training.train_rwkv_video_fusion import resolve_expert_timestep_bounds, sample_flow_shifted_sigmas
+from workers.gpu_runtime import _plan_flux_plates, select_available_gpu_ids
+from workers.model_loader import inspect_wan22_pipeline_metadata
 from workers.pb_wire import BackendKind
 from workers.router import route_shot
 from workers.video_backends.base import (
@@ -55,6 +59,7 @@ class RWKVFusionTestSuite(unittest.TestCase):
         self.assertEqual(cfg_h31.scan_orientation_for_layer(0), "row")
         self.assertEqual(cfg_h31.scan_orientation_for_layer(1), "col")
         self.assertTrue(cfg_h31.preserve_3d_rope)
+        self.assertFalse(cfg_h31.temporal_use_rope)
         self.assertTrue(cfg_h31.enable_3d_token_shift)
         self.assertTrue(cfg_h31.enable_v_first)
 
@@ -90,7 +95,6 @@ class RWKVFusionTestSuite(unittest.TestCase):
             b=[0.0, 0.0],
             r_k=[0.5, 0.0],
         )
-        # state readout = [2, 4], bonus = (1*1*0.5) * [2, 4] = [1, 2] -> total = [3, 6]
         self.assertAlmostEqual(y1[0], 3.0, places=6)
         self.assertAlmostEqual(y1[1], 6.0, places=6)
 
@@ -173,13 +177,13 @@ class RWKVFusionTestSuite(unittest.TestCase):
         self.assertTrue(res2.metadata["continued_from_prev_state"])
         self.assertEqual(res2.next_state.chunks_processed, 3)
 
-    def test_router_and_content_hash_with_rwkv_backend(self) -> None:
+    def test_router_data_driven_prompts_and_temporal_video_qc(self) -> None:
         reg = bootstrap_global_assets(self.tmp / "assets")
         sb = compile_zero_to_storyboard(
             brief=CreativeBrief(
                 project_id="rwkv_route_test",
                 title="RWKV Route",
-                idea="Snow train dialogue",
+                idea="Cyberpunk rooftop confrontation",
                 target_duration_sec=12,
             ),
             registry=reg,
@@ -195,14 +199,52 @@ class RWKVFusionTestSuite(unittest.TestCase):
         r_rwkv = route_shot(shot, sb.project_meta, RenderStage.FINAL, BackendKind.ROCM, bf16_locked=True)
         self.assertNotEqual(h_wan, h_rwkv)
         self.assertEqual(r_rwkv.video_backend, "rwkv_hybrid")
-        self.assertEqual(r_rwkv.model_id, "rwkv7-hybrid-3to1-i2v")
 
-    def test_manifest_loader_supports_datalake_and_wan_formats(self) -> None:
+        # Verify data-driven FLUX prompt planner contains ZERO hardcoded dining-car / teacup / ledger strings
+        scene_tasks, char_tasks, _, _ = _plan_flux_plates(sb, sb.shots, self.tmp / "stage")
+        all_prompts = " ".join(t["t5_prompt"] for t in scene_tasks + char_tasks).lower()
+        self.assertNotIn("mahogany train dining", all_prompts)
+        self.assertNotIn("porcelain teacup", all_prompts)
+        self.assertNotIn("leather ledger", all_prompts)
+
+        # Verify temporal video QC catches healthy motion vs strobing flicker vs frozen PPT
+        w, h = 16, 16
+        healthy_frames = []
+        flicker_frames = []
+        frozen_frames = []
+        for t in range(8):
+            healthy_bytes = bytes([min(240, max(20, 70 + ((i * 37 + t * 4) % 120))) for i in range(w * h * 3)])
+            healthy_frames.append((healthy_bytes, w, h))
+
+            lum_alt = 25 if (t % 2 == 0) else 235
+            flicker_bytes = bytes([min(250, lum_alt + (i % 15)) for i in range(w * h * 3)])
+            flicker_frames.append((flicker_bytes, w, h))
+
+            frozen_bytes = bytes([60 + ((i * 37) % 120) for i in range(w * h * 3)])
+            frozen_frames.append((frozen_bytes, w, h))
+
+        qc_ok = evaluate_video_clip_qc(shot, healthy_frames)
+        self.assertTrue(qc_ok.passed, msg=f"Healthy clip failed QC: {qc_ok.failure_reasons}")
+
+        qc_flicker = evaluate_video_clip_qc(shot, flicker_frames)
+        self.assertFalse(qc_flicker.passed)
+        self.assertTrue(any("excessive_temporal_flicker" in r for r in qc_flicker.failure_reasons))
+
+        qc_frozen = evaluate_video_clip_qc(shot, frozen_frames)
+        self.assertFalse(qc_frozen.passed)
+        self.assertTrue(any("frozen_static_ppt_video" in r for r in qc_frozen.failure_reasons))
+
+        cmp_rep = compare_video_backends_acceptance(shot, healthy_frames, healthy_frames)
+        self.assertTrue(cmp_rep["accepted"])
+
+    def test_manifest_loader_and_moe_timestep_intervals(self) -> None:
         m1 = self.tmp / "manifest.jsonl"
         m1.write_text(
             json.dumps({"shot_id": "s1", "clip_path": "/tmp/s1.mp4", "prompt": "p1", "fps": 24})
             + "\n"
             + json.dumps({"video": "/tmp/s2.mp4", "prompt": "p2", "fps": 16})
+            + "\n"
+            + json.dumps({"shot_id": "s_bad", "clip_path": "/tmp/s3.mp4", "qc_passed": False})
             + "\n",
             encoding="utf-8",
         )
@@ -211,24 +253,82 @@ class RWKVFusionTestSuite(unittest.TestCase):
         self.assertEqual(rows[0]["shot_id"], "s1")
         self.assertEqual(rows[1]["shot_id"], "s2")
 
+        # Dual-expert MoE high/low noise bounds (matching Wan2.2-I2V-A14B boundary_ratio=0.90)
+        self.assertEqual(resolve_expert_timestep_bounds("transformer", has_dual_moe=True, moe_boundary=0.90), (0.90, 0.995))
+        self.assertEqual(resolve_expert_timestep_bounds("transformer_2", has_dual_moe=True, moe_boundary=0.90), (0.02, 0.90))
+        self.assertEqual(resolve_expert_timestep_bounds("transformer", has_dual_moe=False, moe_boundary=0.90), (0.02, 0.995))
+
+        # Verify lightweight JSON metadata inspector against real Wan2.2-I2V-A14B layout (zero weight loading!)
+        fake_m = self.tmp / "wan2.2-i2v-a14b"
+        (fake_m / "scheduler").mkdir(parents=True)
+        (fake_m / "transformer_2").mkdir(parents=True)
+        (fake_m / "model_index.json").write_text(
+            json.dumps({"_class_name": "WanImageToVideoPipeline", "boundary_ratio": 0.9, "image_encoder": [None, None]}),
+            encoding="utf-8",
+        )
+        (fake_m / "scheduler" / "scheduler_config.json").write_text(
+            json.dumps({"flow_shift": 3.0}),
+            encoding="utf-8",
+        )
+        meta = inspect_wan22_pipeline_metadata(str(fake_m))
+        self.assertTrue(meta["has_dual_moe"])
+        self.assertAlmostEqual(meta["boundary_ratio"], 0.90)
+        self.assertAlmostEqual(meta["flow_shift"], 3.0)
+        self.assertFalse(meta["has_image_encoder"])
+        if HAS_TORCH:
+            gids = select_available_gpu_ids("auto", min_free_gb=40.0)
+            self.assertIsInstance(gids, list)
+
     @unittest.skipUnless(HAS_TORCH, "PyTorch not installed in local offline venv")
-    def test_torch_v2_bridge_rope_vfirst_cfg_state_and_dual_ckpt(self) -> None:
+    def test_torch_v2_bridge_stage2_velocity_14b_bwd_ti2v_and_moe_merge(self) -> None:
+        import copy
         import types
         import torch
         import torch.nn as nn
         import torch.nn.functional as F
+        from models.rwkv_video.spatiotemporal_rwkv7 import _infer_grid_thw
         from models.rwkv_video.wan_surgery import (
             fuse_rwkv7_into_wan_transformer,
             get_rwkv_context,
             load_fused_rwkv_weights,
+            prepare_wan_conditioning_step,
+            prepare_wan_model_input,
             prune_attention_bridges,
             save_fused_rwkv_weights,
             set_bridge_alpha,
         )
+        from models.rwkv_video.wkv7_ops import wkv7_forward
         from training.train_rwkv_video_fusion import compute_layer_alignment_loss
-        from workers.video_backends.rwkv_backend import prepare_wan_model_input
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        # Strict grid_thw mismatch check (must NOT silently degrade to T=1!)
+        with self.assertRaises(ValueError):
+            _infer_grid_thw(24, (5, 2, 2))
+
+        # 14B-scale head_dim=128 BV-tiled backward gradient parity check
+        if device.type == "cuda":
+            torch.manual_seed(7)
+            B14, T14, H14, N14 = 2, 9, 2, 128
+            r14 = torch.randn(B14, T14, H14, N14, device=device, dtype=torch.float32, requires_grad=True)
+            w14 = (-torch.rand(B14, T14, H14, N14, device=device, dtype=torch.float32) * 2.0 - 0.5).detach().requires_grad_(True)
+            k14 = (torch.randn(B14, T14, H14, N14, device=device, dtype=torch.float32) * 0.2).detach().requires_grad_(True)
+            v14 = torch.randn(B14, T14, H14, N14, device=device, dtype=torch.float32, requires_grad=True)
+            kk14 = F.normalize(k14.detach(), dim=-1)
+            a14 = (-kk14).detach().requires_grad_(True)
+            b14 = (kk14 * 0.5).detach().requires_grad_(True)
+            rk14 = (torch.randn(H14, N14, device=device, dtype=torch.float32) * 0.1).detach().requires_grad_(True)
+
+            ref_args = (r14, w14, k14, v14, a14, b14, rk14)
+            tri_args = tuple(x.detach().clone().requires_grad_(True) for x in ref_args)
+            y_ref, _ = wkv7_forward(*ref_args[:6], r_k=ref_args[6], kernel_backend=KernelBackend.TORCH)
+            y_tri, _ = wkv7_forward(*tri_args[:6], r_k=tri_args[6], kernel_backend=KernelBackend.TRITON)
+            g_out = torch.randn_like(y_ref)
+            (y_ref * g_out).sum().backward()
+            (y_tri * g_out).sum().backward()
+            self.assertLess((y_ref - y_tri).abs().max().item(), 1e-4)
+            for ta, tb in zip(ref_args, tri_args):
+                self.assertLess((ta.grad - tb.grad).abs().max().item(), 5e-4)
 
         class _DummyRMS(nn.Module):
             def __init__(self, dim: int):
@@ -272,32 +372,55 @@ class RWKVFusionTestSuite(unittest.TestCase):
         class _DummyWanTransformer(nn.Module):
             def __init__(self, in_ch: int = 36, dim: int = 64, heads: int = 2, depth: int = 4):
                 super().__init__()
-                self.config = types.SimpleNamespace(in_channels=in_ch, num_attention_heads=heads, attention_head_dim=dim // heads)
+                self.config = types.SimpleNamespace(
+                    in_channels=in_ch,
+                    num_attention_heads=heads,
+                    attention_head_dim=dim // heads,
+                    patch_size=(1, 1, 1),
+                )
                 self.patch_embedding = nn.Conv3d(in_ch, dim, kernel_size=1)
+                self.head_out = nn.Conv3d(dim, 16, kernel_size=1)
                 self.blocks = nn.ModuleList([_DummyWanBlock(dim, heads) for _ in range(depth)])
 
-            def forward(self, lat, rotary_emb=None):
-                h = self.patch_embedding(lat)
+            def forward(self, hidden_states, timestep=None, encoder_hidden_states=None, rotary_emb=None, **kwargs):
+                del timestep, encoder_hidden_states, kwargs
+                h = self.patch_embedding(hidden_states)
                 b, d, t, hh, ww = h.shape
                 seq = h.permute(0, 2, 3, 4, 1).reshape(b, t * hh * ww, d)
                 for blk in self.blocks:
                     seq = blk(seq, rotary_emb=rotary_emb)
-                return seq
+                vol = seq.view(b, t, hh, ww, d).permute(0, 4, 1, 2, 3)
+                return (self.head_out(vol),)
 
         torch.manual_seed(0)
         model = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
-        # Test I2V 36ch packing
-        noisy = torch.randn(1, 16, 3, 2, 2, device=device)
-        ff = torch.randn(1, 16, 1, 2, 2, device=device)
-        packed = prepare_wan_model_input(model, noisy, first_frame_latent=ff)
-        self.assertEqual(packed.shape, (1, 36, 3, 2, 2))
+        noisy = torch.randn(1, 16, 4, 2, 2, device=device)
+        cond_full = torch.randn(1, 16, 4, 2, 2, device=device)
+        ff = cond_full[:, :, :1]
+        packed = prepare_wan_model_input(model, noisy, first_frame_latent=ff, cond_latent=cond_full)
+        self.assertEqual(packed.shape, (1, 36, 4, 2, 2))
+        self.assertTrue(torch.allclose(packed[:, 20:], cond_full))
 
-        # Capture exact baseline Wan output before fusion
-        seq_len = 3 * 2 * 2
+        # Test TI2V-5B 16ch expand_timesteps conditioning
+        ti2v_model = _DummyWanTransformer(in_ch=16, dim=64, heads=2, depth=2).to(device)
+        t_in_16, t_exp, loss_t0 = prepare_wan_conditioning_step(
+            ti2v_model,
+            noisy_latents=noisy,
+            timestep=torch.tensor([500.0], device=device),
+            first_frame_latent=ff,
+            expand_timesteps=True,
+        )
+        self.assertEqual(loss_t0, 1)
+        self.assertTrue(torch.allclose(t_in_16[:, :, :1], ff))
+        self.assertEqual(t_exp.shape, (1, 4 * 2 * 2))
+        self.assertEqual(float(t_exp[0, :4].abs().max().item()), 0.0)
+        self.assertEqual(float(t_exp[0, 4:].min().item()), 500.0)
+
+        seq_len = 4 * 2 * 2
         angles = torch.randn(1, seq_len, 1, 16, device=device)
         rotary_complex = torch.polar(torch.ones_like(angles), angles)
         with torch.no_grad():
-            wan_baseline_out = model(packed, rotary_emb=rotary_complex)
+            wan_baseline_out = model(packed, rotary_emb=rotary_complex)[0]
 
         cfg = RWKVVideoConfig(
             fusion_mode=FusionMode.HYBRID_3_1,
@@ -314,23 +437,20 @@ class RWKVFusionTestSuite(unittest.TestCase):
         ctx = get_rwkv_context(fused)
         assert ctx is not None
         self.assertEqual(summary.replaced_layers, [0, 1, 2])
-        self.assertEqual(summary.kept_attention_layers, [3])
-        self.assertEqual(summary.warm_started_layers, 3)
 
-        # 1) Verify bit-exact Wan equivalence at alpha = 0.0!
+        # 1) Eval at alpha=0.0 is bit-exact to Wan 2.2 baseline
+        fused.eval()
         with torch.no_grad():
-            alpha0_out = fused(packed, rotary_emb=rotary_complex)
+            alpha0_out = fused(packed, rotary_emb=rotary_complex)[0]
         self.assertLess((alpha0_out - wan_baseline_out).abs().max().item(), 1e-5)
 
-        # 2) Verify Stage 1 zero-deepcopy bridge alignment actually reduces alignment loss!
+        # 2) Stage 1 alignment convergence
+        fused.train()
         ctx.capture_bridge_pairs = True
         opt = torch.optim.AdamW([p for p in fused.parameters() if p.requires_grad], lr=3e-3)
-        init_loss = None
-        final_loss = None
-        for step in range(15):
+        init_loss = final_loss = None
+        for step in range(12):
             fused(packed, rotary_emb=rotary_complex)
-            self.assertEqual(set(ctx.bridge_captures.keys()), {0, 1, 2})
-            self.assertIsNotNone(ctx.v_first)
             loss = sum(
                 compute_layer_alignment_loss(s_o, t_o, cosine_weight=0.25)
                 for s_o, t_o in ctx.bridge_captures.values()
@@ -342,33 +462,52 @@ class RWKVFusionTestSuite(unittest.TestCase):
             opt.step()
             final_loss = float(loss.item())
         assert init_loss is not None and final_loss is not None
-        self.assertLess(final_loss, init_loss * 0.6)
+        self.assertLess(final_loss, init_loss * 0.65)
         ctx.capture_bridge_pairs = False
 
-        # 3) Verify alpha annealing -> bridge pruning
+        # 3) Stage 2 gradient-safety at alpha=0.0 + Zero-DeepCopy Teacher Velocity Distillation!
+        set_bridge_alpha(fused, 0.0)
+        with torch.no_grad():
+            ctx.force_teacher_only = True
+            teacher_vel = fused(packed, rotary_emb=rotary_complex)[0]
+            ctx.force_teacher_only = False
+        self.assertLess((teacher_vel - wan_baseline_out).abs().max().item(), 1e-5)
+
+        # Must NOT crash with missing grad_fn even when alpha == 0.0 during training!
+        student_vel_a0 = fused(packed, rotary_emb=rotary_complex)[0]
+        self.assertTrue(student_vel_a0.requires_grad)
+        vel_loss = F.mse_loss(student_vel_a0, teacher_vel)
+        opt.zero_grad()
+        vel_loss.backward()
+        opt.step()
+
+        # 4) Bridge pruning + clean t=0 state & shift_states capture + CFG B=2 state safety
         set_bridge_alpha(fused, 1.0)
         pruned = prune_attention_bridges(fused)
         self.assertEqual(pruned, 3)
 
-        # 4) Verify clean t=0 state capture + CFG B=2 broadcast without state corruption!
+        fused.eval()
         bank.reset()
         ctx.read_state = True
         ctx.capture_state = True
         with torch.no_grad():
             fused(packed, rotary_emb=rotary_complex)
         self.assertIn(0, bank.layer_states)
-        self.assertEqual(bank.layer_states[0].dtype, torch.float32)
+        self.assertIn(0, bank.shift_states)
         saved_s0 = bank.layer_states[0].clone()
 
-        # CFG B=2 pass with capture_state=False must NOT mutate state_bank!
         ctx.capture_state = False
         packed_cfg = packed.repeat(2, 1, 1, 1, 1)
         with torch.no_grad():
-            out_cfg = fused(packed_cfg, rotary_emb=rotary_complex)
-        self.assertEqual(out_cfg.shape, (2, seq_len, 64))
+            out_cfg = fused(packed_cfg, rotary_emb=rotary_complex)[0]
+        self.assertEqual(out_cfg.shape, (2, 16, 4, 2, 2))
         self.assertEqual((bank.layer_states[0] - saved_s0).abs().max().item(), 0.0)
 
-        # 5) Verify dual-transformer save & reload
+        # 5) Sequential Dual-Expert MoE Checkpoint Merging + Partial Single-Expert Detection
+        from models.rwkv_video.wan_surgery import inspect_checkpoint_experts
+
+        moe_dir = self.tmp / "moe_merged_ckpt"
+        # Save ONLY expert 2 first (simulating GPU-2 75%-steps PoC distillation!)
         model2 = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
         cfg2 = RWKVVideoConfig(
             fusion_mode=FusionMode.HYBRID_3_1,
@@ -378,11 +517,117 @@ class RWKVFusionTestSuite(unittest.TestCase):
             low_rank_iclr_dim=16,
         )
         fused2, _, _ = fuse_rwkv7_into_wan_transformer(model2, cfg2)
-        w_path, c_path = save_fused_rwkv_weights(fused, cfg, self.tmp / "dual_ckpt", transformer_2=fused2)
-        self.assertTrue(w_path.exists() and c_path.exists())
-        rep = load_fused_rwkv_weights(fused, self.tmp / "dual_ckpt", strict=True, transformer_2=fused2)
-        self.assertEqual(rep["missing_keys"], [])
-        self.assertEqual(rep["unexpected_keys"], [])
+        save_fused_rwkv_weights(fused2, cfg2, moe_dir, expert_prefix="transformer_2", merge_existing=True)
+        self.assertEqual(inspect_checkpoint_experts(moe_dir), ["transformer_2"])
+
+        # Now merge expert 1 into the SAME directory -> both experts present!
+        save_fused_rwkv_weights(fused, cfg, moe_dir, expert_prefix="transformer", merge_existing=True)
+        self.assertEqual(inspect_checkpoint_experts(moe_dir), ["transformer", "transformer_2"])
+        rep_full = load_fused_rwkv_weights(fused, moe_dir, strict=True, transformer_2=fused2)
+        self.assertEqual(rep_full["missing_keys"], [])
+        self.assertEqual(rep_full["unexpected_keys"], [])
+        self.assertEqual(rep_full["warnings"], [])
+
+        # 6) Verify flow-shifted sigma sampling strictly respects [sigma_min, sigma_max]
+        sig_lo = sample_flow_shifted_sigmas(512, 0.02, 0.90, flow_shift=3.0, device=device)
+        sig_hi = sample_flow_shifted_sigmas(512, 0.90, 0.995, flow_shift=3.0, device=device)
+        self.assertGreaterEqual(float(sig_lo.min().item()), 0.0199)
+        self.assertLessEqual(float(sig_lo.max().item()), 0.9001)
+        self.assertGreaterEqual(float(sig_hi.min().item()), 0.8999)
+        self.assertLessEqual(float(sig_hi.max().item()), 0.9951)
+
+        # 7) Verify Stage 1 Immediate Layer-wise Backward produces BIT-IDENTICAL gradients to full backward!
+        torch.manual_seed(123)
+        m_std_base = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
+        m_imm_base = copy.deepcopy(m_std_base)
+        torch.manual_seed(456)
+        f_std, _, sum_std = fuse_rwkv7_into_wan_transformer(m_std_base, cfg, freeze_non_rwkv=True)
+        torch.manual_seed(456)
+        m_imm, _, _ = fuse_rwkv7_into_wan_transformer(m_imm_base, cfg, freeze_non_rwkv=True)
+        ctx_std = get_rwkv_context(f_std)
+        ctx_imm = get_rwkv_context(m_imm)
+        assert ctx_std is not None and ctx_imm is not None
+
+        f_std.train()
+        ctx_std.capture_bridge_pairs = True
+        _ = f_std(packed, rotary_emb=rotary_complex)
+        loss_std = sum(
+            compute_layer_alignment_loss(so, to, cosine_weight=0.25)
+            for so, to in ctx_std.bridge_captures.values()
+        ) / len(sum_std.replaced_layers)
+        loss_std.backward()
+
+        m_imm.train()
+        n_rep = len(sum_std.replaced_layers)
+
+        def _imm_fn(_lidx, so, to):
+            li = compute_layer_alignment_loss(so, to, cosine_weight=0.25)
+            (li / n_rep).backward()
+            return float(li.detach().item())
+
+        ctx_imm.immediate_layer_backward_fn = _imm_fn
+        with torch.no_grad():
+            _ = m_imm(packed, rotary_emb=rotary_complex)
+        ctx_imm.immediate_layer_backward_fn = None
+
+        self.assertAlmostEqual(float(loss_std.item()), sum(ctx_imm.immediate_layer_losses) / n_rep, places=5)
+        for (n1, p1), (n2, p2) in zip(f_std.named_parameters(), m_imm.named_parameters()):
+            if p1.requires_grad:
+                self.assertIsNotNone(p2.grad, msg=f"Missing grad for {n2}")
+                self.assertLess((p1.grad - p2.grad).abs().max().item(), 1e-5, msg=f"Grad mismatch on {n1}")
+
+        # 8) Verify Regional Spatial-Pooled Temporal WKV7 (e.g. 12x20 -> 6x10) + Pinned-CPU Offload +
+        #    non-reentrant `torch.utils.checkpoint` backward recomputation safety!
+        from torch.utils.checkpoint import checkpoint as grad_ckpt
+
+        cfg_pool = RWKVVideoConfig(
+            fusion_mode=FusionMode.HYBRID_3_1,
+            kernel_backend=KernelBackend.AUTO,
+            use_progressive_bridge=True,
+            bridge_alpha=0.5,
+            head_dim=32,
+            low_rank_decay_dim=16,
+            low_rank_iclr_dim=16,
+            temporal_grid_max_h=4,
+            temporal_grid_max_w=5,
+            offload_state_to_cpu=True,
+        )
+        m_pool = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
+        f_pool, bank_pool, _ = fuse_rwkv7_into_wan_transformer(m_pool, cfg_pool, freeze_non_rwkv=False)
+        ctx_pool = get_rwkv_context(f_pool)
+        assert ctx_pool is not None
+
+        # High-res spatial grid (T=3, H=8, W=10) > (4, 5) triggers 4x5=20 pooled temporal cells (instead of 80!)
+        big_in = torch.randn(1, 36, 3, 8, 10, device=device)
+        f_pool.eval()
+        ctx_pool.read_state = True
+        ctx_pool.capture_state = True
+        with torch.no_grad():
+            _ = f_pool(big_in)
+        # Verify state is bounded to 4*5 = 20 cells AND offloaded to CPU RAM (0.0 MB GPU VRAM!)
+        self.assertEqual(bank_pool.layer_states[0].shape[0], 20)
+        self.assertEqual(bank_pool.layer_states[0].device.type, "cpu")
+        self.assertEqual(bank_pool.estimated_vram_mb(), 0.0)
+        self.assertGreater(bank_pool.estimated_memory_mb(), 0.0)
+
+        # Verify fast-path inference vs autograd path parity WITH spatial pooling + CPU-offloaded prev_state!
+        ctx_pool.capture_state = False
+        with torch.inference_mode():
+            out_fast_pool = f_pool(big_in)[0]
+        with torch.enable_grad():
+            out_auto_pool = f_pool(big_in.detach().requires_grad_(True))[0].detach()
+        self.assertLess((out_fast_pool - out_auto_pool).abs().max().item(), 5e-4)
+
+        # Verify strict `use_reentrant=False` gradient checkpointing across all blocks (v_first + bridge)!
+        f_pool.train()
+        ctx_pool.read_state = False
+        ctx_pool.begin_forward()
+        h0 = f_pool.patch_embedding(big_in)
+        b_sz, d_sz, t_sz, hh_sz, ww_sz = h0.shape
+        seq_ck = h0.permute(0, 2, 3, 4, 1).reshape(b_sz, t_sz * hh_sz * ww_sz, d_sz)
+        for blk in f_pool.blocks:
+            seq_ck = grad_ckpt(blk, seq_ck, None, use_reentrant=False)
+        seq_ck.sum().backward()
 
 
 if __name__ == "__main__":

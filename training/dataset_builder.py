@@ -183,6 +183,7 @@ def export_rwkv_datalake_manifest(
             "resolution": f"{storyboard.project_meta.width}x{storyboard.project_meta.height}",
             "keyframe_path": str(keyframe_png),
             "clip_path": str(artifact),
+            "qc_passed": res.qc_report.passed,
             "qc_score": res.qc_report.score,
             "qc_metrics": res.qc_report.metrics,
             "source_model": source_model,

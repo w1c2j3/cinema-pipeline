@@ -1,17 +1,29 @@
-"""Maximum-efficiency multi-process resident 4-GPU Blackwell workers (Animagine-XL 4.0 + Wan 2.2)."""
+"""Multi-process resident GPU workers for CUDA (4x RTX PRO 6000) & ROCm (4x MI250 8x64GB GCD BF16).
+
+Clean architecture (v2.1):
+  1. Data-driven FLUX.1-Kontext two-stage master plates (Scene Plate -> OTS Character Anchor -> Shot Keyframe)
+     derived strictly from `AssetRegistry` / `WorldBible` (zero hardcoded episode/dining-car prompts).
+  2. Single resident worker pool per stage: loads `img_pipe` ONCE per GPU and coordinates Phase 0A (Scene Plates)
+     and Phase 0B (Character Anchors) via `mp.Barrier` instead of spawning & destroying 3 separate process pools.
+  3. Content-addressed `render_cache.json` validation (`.png` & `.mp4`) + per-shot `video_backend` routing.
+  4. Automated post-video temporal & consistency QC (`evaluate_video_clip_qc`) on every rendered `.mp4` clip
+     before allowing shots to pass QC or enter `rwkv_datalake`.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import multiprocessing as mp
 import time
 import traceback
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from models.rwkv_video.config import KernelBackend
-from qc_and_post.qc import QCReport, evaluate_shot_qc
+from qc_and_post.qc import QCReport, evaluate_shot_qc, evaluate_video_clip_qc
 from schemas.storyboard import RenderStage, Shot, ShotType, Storyboard
 from workers.ipc_client import EngineIpcClient, read_shm_bytes
 from workers.model_loader import (
@@ -19,7 +31,6 @@ from workers.model_loader import (
     detect_wan_native_fps,
     load_flux_kontext_pipeline,
     load_sdxl_pipeline,
-    load_wan22_i2v_pipeline,
 )
 from workers.pb_wire import BackendKind, PrecisionKind
 from workers.router import route_shot
@@ -28,12 +39,13 @@ from workers.video_backends.base import (
     VideoBackendConfig,
     VideoBackendKind,
     VideoGenRequest,
+    VideoGeneratorBackend,
     create_video_backend,
 )
 
 
 def _save_ppm_p6(rgb_img, ppm_path: Path) -> None:
-    """Write a PIL RGB image directly as binary PPM (P6) for zero-overhead C++ CUDA ingestion."""
+    """Write a PIL RGB image directly as binary PPM (P6) for optional legacy C++ engine ingestion."""
     ppm_path.parent.mkdir(parents=True, exist_ok=True)
     w, h = rgb_img.size
     raw = rgb_img.convert("RGB").tobytes()
@@ -56,11 +68,13 @@ def _dataset_worker(
     try:
         import torch
 
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.enable_flash_sdp(True)
-        torch.backends.cuda.enable_cudnn_sdp(True)
+        is_rocm = getattr(torch.version, "hip", None) is not None
+        if not is_rocm:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.enable_flash_sdp(True)
+            torch.backends.cuda.enable_cudnn_sdp(True)
         torch.set_float32_matmul_precision("high")
         torch.cuda.set_device(gpu_id)
         device = torch.device(f"cuda:{gpu_id}")
@@ -113,6 +127,39 @@ def _dataset_worker(
         out_queue.put({"gpu_id": gpu_id, "error": traceback.format_exc()})
 
 
+def select_available_gpu_ids(
+    requested: str = "auto",
+    min_free_gb: float = 40.0,
+) -> List[int]:
+    """Select GPU device IDs with sufficient free VRAM (avoids colliding with co-tenants on shared servers)."""
+    import torch
+
+    total_count = torch.cuda.device_count()
+    if total_count < 1:
+        return []
+    if requested.strip() and requested.strip().lower() != "auto":
+        parsed = [int(x.strip()) for x in requested.split(",") if x.strip()]
+        valid = [gid for gid in parsed if 0 <= gid < total_count]
+        if not valid:
+            raise ValueError(f"Requested --gpu-ids '{requested}' matched no valid CUDA devices (count={total_count}).")
+        return valid
+
+    free_by_id: List[Tuple[int, float]] = []
+    for gid in range(total_count):
+        try:
+            free_b, _ = torch.cuda.mem_get_info(gid)
+            free_by_id.append((gid, free_b / (1024.0 ** 3)))
+        except Exception:
+            free_by_id.append((gid, 999.0))
+
+    eligible = [gid for gid, f_gb in free_by_id if f_gb >= min_free_gb]
+    if eligible:
+        return eligible
+    # Fallback on smaller dev GPUs (e.g. 16GB RTX 5070 Ti): pick the GPU with the most free VRAM
+    best_gid = max(free_by_id, key=lambda item: item[1])[0]
+    return [best_gid]
+
+
 def generate_character_dataset_4gpu(
     samples: List[Dict[str, Any]],
     negative_prompt: str,
@@ -123,13 +170,16 @@ def generate_character_dataset_4gpu(
     steps: int = 20,
     batch_size: int = 4,
     init_from_config: bool = False,
+    gpu_ids: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
-    """Generate multi-angle character LoRA training dataset across all N GPUs concurrently."""
+    """Generate multi-angle character LoRA training dataset across selected GPUs concurrently."""
+    target_gpus = list(gpu_ids) if gpu_ids else list(range(max(1, num_gpus)))
+    n_slots = len(target_gpus)
     ctx = mp.get_context("spawn")
     q: mp.Queue = ctx.Queue()
-    shards: List[List[Dict[str, Any]]] = [[] for _ in range(num_gpus)]
+    shards: List[List[Dict[str, Any]]] = [[] for _ in range(n_slots)]
     for i, item in enumerate(samples):
-        shards[i % num_gpus].append(
+        shards[i % n_slots].append(
             {
                 "image_path": item["image_path"],
                 "caption": item["caption"],
@@ -141,10 +191,10 @@ def generate_character_dataset_4gpu(
     procs = [
         ctx.Process(
             target=_dataset_worker,
-            args=(gid, shards[gid], model_id, width, height, steps, batch_size, init_from_config, q),
+            args=(target_gpus[slot], shards[slot], model_id, width, height, steps, batch_size, init_from_config, q),
         )
-        for gid in range(num_gpus)
-        if shards[gid]
+        for slot in range(n_slots)
+        if shards[slot]
     ]
     t0 = time.perf_counter()
     for p in procs:
@@ -164,64 +214,6 @@ def generate_character_dataset_4gpu(
         "images_per_sec": round(len(samples) / max(1e-6, wall), 3),
         "gpu_stats": sorted(stats, key=lambda x: x["gpu_id"]),
     }
-
-
-def _snap_wan_frame_count(raw_frames: int, min_frames: int = 25, max_frames: int = 81) -> int:
-    """Wan 2.2 requires frame count = 4*k + 1."""
-    clamped = max(min_frames, min(max_frames, raw_frames))
-    k = max(1, round((clamped - 1) / 4))
-    return 4 * k + 1
-
-
-def _render_worker_process(
-    gpu_id: int,
-    tasks_dicts: List[Dict[str, Any]],
-    storyboard_json: str,
-    stage_str: str,
-    socket_path: str,
-    stage_dir_str: str,
-    image_model_id: str,
-    video_model_id: str,
-    lora_paths: List[str],
-    wan_steps: int,
-    wan_max_frames: int,
-    wan_batch_size: int,
-    scene_plate_paths: Dict[str, str],
-    char_plate_paths: Dict[str, str],
-    init_from_config: bool,
-    video_backend_str: str,
-    rwkv_checkpoint: Optional[str],
-    rwkv_kernel_str: str,
-    compile_video: bool,
-    keep_image_model_resident: bool,
-    out_queue: mp.Queue,
-) -> None:
-    try:
-        _render_worker_impl(
-            gpu_id,
-            tasks_dicts,
-            storyboard_json,
-            stage_str,
-            socket_path,
-            stage_dir_str,
-            image_model_id,
-            video_model_id,
-            lora_paths,
-            wan_steps,
-            wan_max_frames,
-            wan_batch_size,
-            scene_plate_paths,
-            char_plate_paths,
-            init_from_config,
-            video_backend_str,
-            rwkv_checkpoint,
-            rwkv_kernel_str,
-            compile_video,
-            keep_image_model_resident,
-            out_queue,
-        )
-    except Exception:
-        out_queue.put({"gpu_id": gpu_id, "error": traceback.format_exc()})
 
 
 _WAN_VIDEO_NEG = (
@@ -259,13 +251,23 @@ def _gentle_highlight_guard(rgb_img):
 
 def _strip_sdxl_tags(text: str) -> str:
     """Remove SDXL Danbooru trigger tokens for natural-language FLUX.1-Kontext prompts."""
-    skip = {"solo", "2people", "1boy", "1girl"}
+    skip = {"solo", "2people", "1boy", "1girl", "masterpiece", "high score", "great score", "absurdres"}
     parts = [
         tok.strip()
         for tok in text.split(",")
         if tok.strip() and tok.strip().lower() not in skip and not tok.strip().lower().startswith("ch_")
     ]
     return ", ".join(parts)
+
+
+def _resolve_style_aesthetic(sb: Storyboard) -> str:
+    """Read visual style aesthetic direction dynamically from Storyboard AssetRegistry (zero hardcoded lore)."""
+    style = sb.asset_registry.styles.get(sb.project_meta.style_asset_id)
+    if style and getattr(style, "base_prompt_prefix", "").strip():
+        cleaned = _strip_sdxl_tags(style.base_prompt_prefix)
+        if cleaned:
+            return cleaned
+    return "cinematic stylized 3D anime cutscene render, lineless PBR shaders, coherent lighting"
 
 
 def _call_flux_kontext(
@@ -315,100 +317,59 @@ def _call_flux_kontext(
     return out_img
 
 
-def _style_b_scene_plate_prompts(
+def _build_scene_plate_prompts(
     scene: Any,
+    style_desc: str,
     scene_chars: Optional[List[Any]] = None,
-) -> tuple[str, str]:
-    """Build lineless UE5/ZZZ 3D stylized PBR cutscene prompts for the Master Scene Plate (Two-Shot when 2 speakers)."""
+) -> Tuple[str, str]:
+    """Data-driven Master Scene Plate prompts constructed from SceneAsset & CharacterAssets."""
     chars = scene_chars or []
+    scene_desc = _strip_sdxl_tags(scene.prompt_anchor)
+    lighting_desc = getattr(scene, "lighting", "cinematic balanced key and rim light")
+
     if len(chars) >= 2:
-        left_char, right_char = chars[0], chars[1]
-        left_desc = _strip_sdxl_tags(left_char.prompt_anchor)
-        right_desc = _strip_sdxl_tags(right_char.prompt_anchor)
-        clip_prompt = (
-            "Unreal Engine 5 stylized 3D game cutscene still, Zenless Zone Zero 3D character render, "
-            "lineless 3D PBR shaders, two men seated facing each other across dark mahogany train dining table night, "
-            "warm tungsten rim light"
-        )
+        left_desc = _strip_sdxl_tags(chars[0].prompt_anchor)
+        right_desc = _strip_sdxl_tags(chars[1].prompt_anchor)
+        clip_prompt = f"{style_desc}, wide two-shot in {scene_desc}, {lighting_desc}"[:300]
         t5_prompt = (
-            "Unreal Engine 5 stylized 3D game cutscene still, Zenless Zone Zero 3D character aesthetics: strictly lineless "
-            "3D sculpted geometry (zero black 2D ink outlines), smooth stylized 3D skin with soft subsurface scattering, "
-            "luminous stylized 3D eyes, sculpted hair with anisotropic sheen, detailed PBR wool, canvas, brass, and dark "
-            "mahogany textures, warm tungsten rim light vs deep Prussian-blue night shadows. "
-            "Wide TWO-SHOT across a dark mahogany train dining table at night: "
-            f"ON THE LEFT booth facing RIGHT sits {left_desc}; "
-            f"OPPOSITE ON THE RIGHT booth facing LEFT eye-to-eye sits {right_desc}. "
-            "Table holds ONLY ONE white porcelain teacup before the left man, ONLY ONE white porcelain teacup before the "
-            "right man (two single-handle cups total), and ONE closed brown leather ledger. "
-            "Arched background windows show dark alpine pines under Prussian-blue starry sky beside glowing twin brass sconces."
+            f"Visual style: {style_desc}. Wide establishing TWO-SHOT inside {scene_desc} ({lighting_desc}). "
+            f"On the LEFT side facing right is {left_desc}; opposite on the RIGHT side facing left eye-to-eye is {right_desc}. "
+            "Maintain coherent spatial geometry, consistent prop placement, clean anatomy, and steady exposure."
         )
         return clip_prompt, t5_prompt
 
-    clip_prompt = (
-        "Unreal Engine 5 stylized 3D game cutscene still, Zenless Zone Zero environment render, "
-        "lineless 3D PBR shaders, dark mahogany train dining car night, starry pine window, zero people"
-    )
+    clip_prompt = f"{style_desc}, wide establishing shot, {scene_desc}, {lighting_desc}, no people"[:300]
     t5_prompt = (
-        "An Unreal Engine 5 stylized 3D game cutscene still following Zenless Zone Zero environment art direction: "
-        "strictly lineless 3D PBR dark mahogany woodgrain, crimson leather booths, brass sconces, volumetric dust motes in "
-        f"warm tungsten rays, and night-train realism. Wide establishing shot inside an {scene.prompt_anchor}; {scene.lighting}. "
-        "Two single-handle white porcelain teacups on saucers and one closed brown leather ledger on the foreground table, "
-        "zero people, zero receding train tracks or roads outside the arched side windows."
+        f"Visual style: {style_desc}. Wide establishing environment shot of {scene_desc}; lighting: {lighting_desc}. "
+        "Clean architectural perspective, coherent props and materials, zero people."
     )
     return clip_prompt, t5_prompt
 
 
-def _style_b_char_anchor_prompts(
+def _build_char_anchor_prompts(
     char: Any,
     scene: Any,
+    style_desc: str,
     reverse_side: bool,
     counterpart_char: Optional[Any] = None,
-) -> tuple[str, str]:
-    """Build lineless UE5/ZZZ 3D OTS / Reverse-OTS Character Anchor prompts conditioned on the Master Two-Shot."""
+) -> Tuple[str, str]:
+    """Data-driven OTS / Reverse-OTS Character Anchor prompts conditioned on the Master Scene Plate."""
     char_desc = _strip_sdxl_tags(char.prompt_anchor)
+    scene_desc = _strip_sdxl_tags(scene.prompt_anchor)
+    lighting_desc = getattr(scene, "lighting", "cinematic lighting")
     counterpart_hint = (
         _strip_sdxl_tags(counterpart_char.prompt_anchor)
         if counterpart_char is not None
-        else "counterpart in dark coat"
+        else "foreground listener seen from behind"
     )
-    if reverse_side:
-        clip_prompt = (
-            "Tight reverse over-the-shoulder 3D game cutscene close-up, large blurred charcoal-coat shoulder from behind "
-            "filling left foreground third, focusing sharply on 24yo dark-haired man in olive coat crimson scarf right-center "
-            "looking left, Unreal Engine 5 stylized lineless 3D PBR render"
-        )
-        spatial_t5 = (
-            "CHANGE CAMERA ANGLE AND ZOOM IN to a tight REVERSE OVER-THE-SHOULDER (OTS) dialogue close-up: place the camera "
-            f"directly behind the LEFT older man's ({counterpart_hint}) large out-of-focus BLURRED charcoal military coat "
-            "shoulder and back of silver-streaked dark hair filling the bottom-LEFT foreground third seen strictly FROM BEHIND "
-            "(NEVER show the foreground left person's face). Across the table in the RIGHT-CENTER sits the sharp in-focus "
-            f"24yo youthful clean-shaven 3D stylized man ({char_desc}) angled 3/4 LEFT, looking straight left across the table "
-            "into his counterpart's eyes while speaking, both hands completely empty resting calmly on the mahogany table near "
-            "the closed brown leather ledger and one white porcelain teacup (zero paper, zero cards)."
-        )
-    else:
-        # Mirror-roundtrip geometry: on horizontally mirrored Two-Shot input, counterpart is temporarily LEFT
-        # and speaker is temporarily RIGHT; output is mirrored back after generation to preserve 180-deg layout.
-        clip_prompt = (
-            "Tight reverse over-the-shoulder 3D game cutscene close-up, large blurred olive-coat crimson-scarf shoulder "
-            "from behind filling left foreground third, focusing sharply on 38yo silver-templed man in charcoal coat "
-            "right-center looking left, Unreal Engine 5 stylized lineless 3D PBR render"
-        )
-        spatial_t5 = (
-            "CHANGE CAMERA ANGLE AND ZOOM IN to a tight OVER-THE-SHOULDER (OTS) dialogue close-up: place the camera "
-            f"directly behind the LEFT young man's ({counterpart_hint}) large out-of-focus BLURRED olive-khaki coat "
-            "shoulder, dark crimson scarf, and back of tousled brown hair filling the bottom-LEFT foreground third seen "
-            "strictly FROM BEHIND (NEVER show the foreground left person's face). Across the table in the RIGHT-CENTER sits "
-            f"the sharp in-focus 38yo mature 3D stylized man ({char_desc}) angled 3/4 LEFT, looking straight left across the "
-            "table into his counterpart's eyes while speaking, both hands completely empty resting calmly on the mahogany "
-            "table beside one white porcelain teacup (zero paper, zero cards)."
-        )
-
+    framing_tag = "reverse over-the-shoulder" if reverse_side else "over-the-shoulder"
+    clip_prompt = f"{style_desc}, tight {framing_tag} medium close-up on {char.name}, {lighting_desc}"[:300]
     t5_prompt = (
-        f"{spatial_t5} Maintain the exact Unreal Engine 5 stylized 3D game cutscene render quality and Zenless Zone Zero 3D PBR "
-        "material fidelity from the reference scene: strictly lineless 3D sculpted geometry with zero black 2D ink outlines, "
-        "smooth stylized 3D skin with soft subsurface scattering, luminous stylized 3D eyes, volumetric warm tungsten sconce "
-        "lighting, dark mahogany woodgrain, and deep Prussian-blue starry pine window."
+        f"CHANGE CAMERA ANGLE AND ZOOM IN to a tight {framing_tag.upper()} (OTS) dialogue medium close-up: "
+        f"place the camera behind the out-of-focus blurred foreground shoulder and back of head of ({counterpart_hint}) "
+        "filling the lower-left foreground third seen strictly FROM BEHIND (never show foreground listener's face). "
+        f"In sharp focus in the right-center sits/stands ({char_desc}) angled 3/4 left looking across toward the listener. "
+        f"Preserve exact visual style ({style_desc}), environment continuity ({scene_desc}), and lighting ({lighting_desc})."
     )
     return clip_prompt, t5_prompt
 
@@ -420,132 +381,66 @@ def _extract_beat_action(shot: Shot, sb: Storyboard) -> str:
         ch = sb.asset_registry.characters.get(actor.character_id)
         if ch:
             beat_action = beat_action.replace(_strip_sdxl_tags(ch.prompt_anchor), "").strip(" ,")
-    return beat_action
+    return beat_action or _strip_sdxl_tags(shot.prompt)
 
 
-def _style_b_macro_insert_prompts(shot: Shot, sb: Storyboard) -> tuple[str, str]:
-    """Build lineless UE5/ZZZ 3D PBR pure T2I dual prompts for tight 85mm tabletop macro insert close-ups."""
+def _build_macro_insert_prompts(shot: Shot, sb: Storyboard, style_desc: str) -> Tuple[str, str]:
+    """Data-driven 85mm macro insert close-up prompt derived from shot & scene assets."""
     scene = sb.asset_registry.scenes[shot.scene_asset_id]
+    scene_desc = _strip_sdxl_tags(scene.prompt_anchor)
     beat_action = _extract_beat_action(shot, sb)
-    clip_prompt = (
-        "Unreal Engine 5 stylized 3D game cutscene 85mm macro close-up, Zenless Zone Zero PBR render, "
-        "lineless 3D shaders, dark mahogany table, olive coat hand turning ledger page, one white teacup"
-    )
+    clip_prompt = f"{style_desc}, 85mm macro insert close-up, {beat_action}"[:300]
     t5_prompt = (
-        "An Unreal Engine 5 stylized 3D game cutscene still following Zenless Zone Zero 3D PBR shading: strictly lineless "
-        "3D sculpted surfaces with zero black 2D ink outlines, glossy dark mahogany woodgrain, warm tungsten specular "
-        f"reflections, and soft bokeh depth of field ({scene.lighting}). Tight high-angle 85mm macro insert close-up filling "
-        "the ENTIRE frame with the polished dark mahogany dining table surface (strictly NO walls, NO leather booths, NO brass "
-        f"lamp base, NO people faces): {beat_action}. Show a sculpted 3D stylized adult male hand in an olive-khaki coat cuff "
-        "with exact five clean fingers gently turning a crisp page of an open brown leather ledger filled with neat handwritten "
-        "ink columns (zero pen), and ONLY ONE single-handle white porcelain teacup on a saucer in the upper-left with thin "
-        "vertical steam curling solely from the tea surface."
+        f"Visual style: {style_desc}. Tight 85mm macro insert close-up ({shot.camera.focal_length_mm}mm, shallow depth of field) "
+        f"in {scene_desc} ({scene.lighting}): {beat_action}. Clean five-finger hand anatomy if hands appear, coherent props, no faces."
     )
     return clip_prompt, t5_prompt
 
 
-def _kontext_shot_prompts(shot: Shot, sb: Storyboard, has_char_anchor: bool) -> tuple[str, str]:
-    """Build lineless UE5/ZZZ 3D cutscene CLIP+T5 prompts from either an OTS Character Anchor or Master Scene Plate."""
+def _kontext_shot_prompts(shot: Shot, sb: Storyboard, style_desc: str, has_char_anchor: bool) -> Tuple[str, str]:
+    """Data-driven shot keyframe CLIP+T5 prompts conditioned on Character Anchor or Scene Plate."""
     scene = sb.asset_registry.scenes[shot.scene_asset_id]
+    scene_desc = _strip_sdxl_tags(scene.prompt_anchor)
     beat_action = _extract_beat_action(shot, sb)
     char_descs = []
     for actor in shot.actors:
         ch = sb.asset_registry.characters.get(actor.character_id)
         if ch:
-            char_descs.append(_strip_sdxl_tags(ch.prompt_anchor))
+            char_descs.append(f"{_strip_sdxl_tags(ch.prompt_anchor)} ({actor.expression}, {actor.pose_hint})")
     chars_txt = ("; ".join(char_descs) + ". ") if char_descs else ""
 
     if has_char_anchor:
         clip_prompt = (
-            f"Unreal Engine 5 stylized 3D game cutscene, {shot.camera.shot_size}, "
-            "lineless 3D PBR render, keep OTS blurred foreground shoulder and speaker identity, perform beat action"
-        )
+            f"{style_desc}, {shot.camera.shot_size}, preserve OTS speaker identity and lighting, {beat_action}"
+        )[:300]
         t5_prompt = (
-            "Preserve the exact Unreal Engine 5 / Zenless Zone Zero lineless 3D stylized PBR character identity, hairstyle, "
-            "coat materials, blurred out-of-focus foreground counterpart over-the-shoulder silhouette, mahogany booth, brass "
-            "sconce lighting, and Prussian-blue starry pine window from the reference OTS frame (zero black 2D ink outlines). "
-            f"Keep the exact OTS framing ({shot.camera.shot_size}, {shot.camera.focal_length_mm}mm) while updating the speaker's "
-            f"head angle, speaking mouth expression, and hands/props strictly according to this beat: {chars_txt}{beat_action}. "
-            "Follow empty-hand or prop instructions literally, clean five-finger 3D hands, zero harsh glare."
+            f"Preserve the exact character identity, outfit materials, blurred foreground over-the-shoulder silhouette, "
+            f"environment ({scene_desc}), and lighting ({scene.lighting}) from the reference frame ({style_desc}). "
+            f"Keep {shot.camera.shot_size} ({shot.camera.focal_length_mm}mm) framing while performing this beat: "
+            f"{chars_txt}{beat_action}. Clean anatomy, steady exposure."
         )
         return clip_prompt, t5_prompt
 
-    clip_prompt = (
-        f"Unreal Engine 5 stylized 3D game cutscene, {shot.camera.shot_size}, "
-        "lineless 3D PBR render, mahogany train dining car night, warm tungsten light"
-    )
+    clip_prompt = f"{style_desc}, {shot.camera.shot_size}, {scene_desc}, {beat_action}"[:300]
     t5_prompt = (
-        "Preserve the exact Unreal Engine 5 / Zenless Zone Zero lineless 3D stylized PBR game cutscene art direction, dark "
-        "mahogany woodgrain, crimson leather booths, warm tungsten sconce lighting, and white porcelain teacup craftsmanship "
-        f"from the reference frame ({scene.lighting}). Frame a clean {shot.camera.shot_size} ({shot.camera.focal_length_mm}mm): "
-        f"{chars_txt}{beat_action}. Zero black 2D ink outlines, clean five-finger 3D hands, zero extra cups or hallucinated props."
+        f"Preserve the exact environment architecture, materials, and lighting ({scene_desc}; {scene.lighting}) "
+        f"from the reference plate ({style_desc}). Frame a {shot.camera.shot_size} ({shot.camera.focal_length_mm}mm): "
+        f"{chars_txt}{beat_action}. Clean anatomy, coherent props, steady exposure."
     )
     return clip_prompt, t5_prompt
 
 
-def _kontext_shot_prompt(shot: Shot, sb: Storyboard) -> str:
-    """Backward-compatible wrapper returning the detailed Style B T5 prompt."""
-    return _kontext_shot_prompts(shot, sb, has_char_anchor=False)[1]
-
-
-def _scene_plate_worker(
-    gpu_id: int,
-    scene_tasks: List[Dict[str, str]],
-    model_id: str,
-    width: int,
-    height: int,
-    steps: int,
-    out_queue: mp.Queue,
-) -> None:
-    try:
-        import torch
-
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cuda.enable_flash_sdp(True)
-        torch.backends.cuda.enable_cudnn_sdp(True)
-        torch.cuda.set_device(gpu_id)
-        device = torch.device(f"cuda:{gpu_id}")
-        pipe = load_flux_kontext_pipeline(model_id, device=device, dtype=torch.bfloat16)
-        pipe.set_progress_bar_config(disable=True)
-
-        plates: Dict[str, str] = {}
-        with torch.inference_mode():
-            for idx, task in enumerate(scene_tasks):
-                gen = torch.Generator(device=device).manual_seed(9100 + gpu_id * 17 + idx)
-                img = _call_flux_kontext(
-                    pipe=pipe,
-                    clip_prompt=task["clip_prompt"],
-                    t5_prompt=task["t5_prompt"],
-                    width=width,
-                    height=height,
-                    steps=steps,
-                    guidance_scale=3.5,
-                    generator=gen,
-                    ref_image=None,
-                )
-                out_p = Path(task["out_path"])
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                img.save(out_p)
-                plates[task["scene_id"]] = str(out_p)
-        torch.cuda.synchronize(device)
-        out_queue.put({"gpu_id": gpu_id, "plates": plates})
-    except Exception:
-        out_queue.put({"gpu_id": gpu_id, "error": traceback.format_exc()})
-
-
-def _generate_scene_plates_flux(
+def _plan_flux_plates(
     storyboard: Storyboard,
-    image_model_id: str,
+    shots_to_render: List[Shot],
     stage_dir: Path,
-    num_gpus: int,
-    width: int,
-    height: int,
-    steps: int = 36,
-) -> Dict[str, str]:
-    """Phase 0A: Generate one canonical ZZZ 3D Master Scene Plate (Two-Shot when 2 speakers) per scene_asset_id."""
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str], Dict[str, str]]:
+    """Plan Scene Plate (Phase 0A) and Character OTS Anchor (Phase 0B) tasks without spawning extra processes."""
+    style_desc = _resolve_style_aesthetic(storyboard)
+
     scene_char_map: Dict[str, List[Any]] = {}
     scene_char_seen: Dict[str, set[str]] = {}
+    scene_speakers: Dict[str, List[str]] = {}
     for shot in storyboard.shots:
         sid = shot.scene_asset_id
         seen_c = scene_char_seen.setdefault(sid, set())
@@ -555,165 +450,51 @@ def _generate_scene_plates_flux(
             if cid not in seen_c and cid in storyboard.asset_registry.characters:
                 seen_c.add(cid)
                 char_list.append(storyboard.asset_registry.characters[cid])
+        if len(shot.actors) == 1:
+            cid0 = shot.actors[0].character_id
+            sp_list = scene_speakers.setdefault(sid, [])
+            if cid0 not in sp_list and cid0 in storyboard.asset_registry.characters:
+                sp_list.append(cid0)
 
-    unique_scenes: List[Dict[str, str]] = []
-    seen: set[str] = set()
+    active_scene_ids = {s.scene_asset_id for s in shots_to_render}
+    scene_tasks: List[Dict[str, Any]] = []
+    scene_plate_paths: Dict[str, str] = {}
+    seen_scenes: set[str] = set()
+
     for shot in storyboard.shots:
         sid = shot.scene_asset_id
-        if sid in seen:
+        if sid in seen_scenes or sid not in active_scene_ids:
             continue
-        seen.add(sid)
+        seen_scenes.add(sid)
+        out_p = stage_dir / f"scene_plate_{sid}.png"
+        scene_plate_paths[sid] = str(out_p)
+        if out_p.exists():
+            continue
         sc = storyboard.asset_registry.scenes[sid]
-        clip_prompt, t5_prompt = _style_b_scene_plate_prompts(sc, scene_chars=scene_char_map.get(sid, []))
-        unique_scenes.append(
+        clip_p, t5_p = _build_scene_plate_prompts(sc, style_desc=style_desc, scene_chars=scene_char_map.get(sid, []))
+        scene_tasks.append(
             {
                 "scene_id": sid,
-                "clip_prompt": clip_prompt,
-                "t5_prompt": t5_prompt,
-                "out_path": str(stage_dir / f"scene_plate_{sid}.png"),
+                "clip_prompt": clip_p,
+                "t5_prompt": t5_p,
+                "out_path": str(out_p),
             }
         )
-    if not unique_scenes:
-        return {}
-
-    eff_gpus = min(num_gpus, len(unique_scenes))
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    shards: List[List[Dict[str, str]]] = [[] for _ in range(eff_gpus)]
-    for i, item in enumerate(unique_scenes):
-        shards[i % eff_gpus].append(item)
-
-    procs = [
-        ctx.Process(
-            target=_scene_plate_worker,
-            args=(gid, shards[gid], image_model_id, width, height, steps, q),
-        )
-        for gid in range(eff_gpus)
-        if shards[gid]
-    ]
-    for p in procs:
-        p.start()
-    res_list = [q.get() for _ in procs]
-    for p in procs:
-        p.join()
-        if p.exitcode != 0:
-            raise RuntimeError(f"Scene plate worker exited with code {p.exitcode}")
-    merged: Dict[str, str] = {}
-    for item in res_list:
-        if "error" in item:
-            raise RuntimeError(f"Scene plate worker failed:\n{item['error']}")
-        merged.update(item["plates"])
-    return merged
-
-
-def _char_plate_worker(
-    gpu_id: int,
-    char_tasks: List[Dict[str, Any]],
-    model_id: str,
-    width: int,
-    height: int,
-    steps: int,
-    out_queue: mp.Queue,
-) -> None:
-    try:
-        import numpy as np
-        from PIL import Image, ImageOps
-        import torch
-
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cuda.enable_flash_sdp(True)
-        torch.backends.cuda.enable_cudnn_sdp(True)
-        torch.cuda.set_device(gpu_id)
-        device = torch.device(f"cuda:{gpu_id}")
-        pipe = load_flux_kontext_pipeline(model_id, device=device, dtype=torch.bfloat16)
-        pipe.set_progress_bar_config(disable=True)
-
-        char_plates: Dict[str, str] = {}
-        with torch.inference_mode():
-            for idx, task in enumerate(char_tasks):
-                ref_scene = Image.open(task["scene_plate_path"]).convert("RGB")
-                do_roundtrip = bool(task.get("mirror_roundtrip", False))
-                if do_roundtrip or task.get("mirror_ref", False):
-                    ref_scene = ImageOps.mirror(ref_scene)
-                ref_arr = np.asarray(ref_scene.resize((width, height), Image.Resampling.BILINEAR), dtype=np.float32)
-
-                base_seed = 9300 + gpu_id * 23 + idx * 11
-                best_img = None
-                best_diff = -1.0
-                for retry_idx in range(3):
-                    gen = torch.Generator(device=device).manual_seed(base_seed + 77 * retry_idx)
-                    t5_use = task["t5_prompt"]
-                    if retry_idx > 0:
-                        t5_use = (
-                            "DRASTICALLY MOVE THE CAMERA BEHIND THE FOREGROUND LISTENER'S SHOULDER AND ZOOM IN CLOSE! "
-                            "Do not repeat the wide two-shot framing. "
-                            + t5_use
-                        )
-                    cand_img = _call_flux_kontext(
-                        pipe=pipe,
-                        clip_prompt=task["clip_prompt"],
-                        t5_prompt=t5_use,
-                        width=width,
-                        height=height,
-                        steps=steps,
-                        guidance_scale=3.5,
-                        generator=gen,
-                        ref_image=ref_scene,
-                    )
-                    out_arr = np.asarray(cand_img, dtype=np.float32)
-                    diff = float(np.mean(np.abs(out_arr - ref_arr)))
-                    if diff > best_diff:
-                        best_diff = diff
-                        best_img = cand_img
-                    if diff >= 22.0:
-                        break
-
-                if do_roundtrip and best_img is not None:
-                    best_img = ImageOps.mirror(best_img)
-
-                out_p = Path(task["out_path"])
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                best_img.save(out_p)
-                char_plates[task["key"]] = str(out_p)
-        torch.cuda.synchronize(device)
-        out_queue.put({"gpu_id": gpu_id, "char_plates": char_plates})
-    except Exception:
-        out_queue.put({"gpu_id": gpu_id, "error": traceback.format_exc()})
-
-
-def _generate_char_anchor_plates_flux(
-    storyboard: Storyboard,
-    scene_plate_paths: Dict[str, str],
-    image_model_id: str,
-    stage_dir: Path,
-    num_gpus: int,
-    width: int,
-    height: int,
-    steps: int = 36,
-) -> Dict[str, str]:
-    """Phase 0B: Generate per-scene OTS Character Anchor Plates conditioned directly on the Two-Shot Scene Plate."""
-    scene_speakers: Dict[str, List[str]] = {}
-    for shot in storyboard.shots:
-        if len(shot.actors) != 1:
-            continue
-        sid = shot.scene_asset_id
-        cid = shot.actors[0].character_id
-        lst = scene_speakers.setdefault(sid, [])
-        if cid not in lst and cid in storyboard.asset_registry.characters:
-            lst.append(cid)
 
     char_tasks: List[Dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    char_plate_paths: Dict[str, str] = {}
+    seen_char_keys: set[str] = set()
     scene_char_counter: Dict[str, int] = {}
 
     for shot in storyboard.shots:
         if len(shot.actors) != 1:
             continue
         sid = shot.scene_asset_id
+        if sid not in active_scene_ids:
+            continue
         cid = shot.actors[0].character_id
         key = f"{sid}::{cid}"
-        if key in seen_keys:
+        if key in seen_char_keys:
             continue
         scene_plate = scene_plate_paths.get(sid)
         char_asset = storyboard.asset_registry.characters.get(cid)
@@ -721,15 +502,22 @@ def _generate_char_anchor_plates_flux(
         if not scene_plate or not char_asset or not scene_asset:
             continue
 
-        seen_keys.add(key)
+        seen_char_keys.add(key)
         order_in_scene = scene_char_counter.get(sid, 0)
         scene_char_counter[sid] = order_in_scene + 1
         reverse_side = (order_in_scene % 2) == 1
+
+        out_p = stage_dir / f"char_plate_{sid}_{cid}.png"
+        char_plate_paths[key] = str(out_p)
+        if out_p.exists():
+            continue
+
         other_cids = [c for c in scene_speakers.get(sid, []) if c != cid]
         counterpart_char = storyboard.asset_registry.characters.get(other_cids[0]) if other_cids else None
-        clip_prompt, t5_prompt = _style_b_char_anchor_prompts(
+        clip_p, t5_p = _build_char_anchor_prompts(
             char_asset,
             scene_asset,
+            style_desc=style_desc,
             reverse_side=reverse_side,
             counterpart_char=counterpart_char,
         )
@@ -737,149 +525,63 @@ def _generate_char_anchor_plates_flux(
             {
                 "key": key,
                 "scene_plate_path": scene_plate,
-                "mirror_ref": False,
                 "mirror_roundtrip": not reverse_side,
-                "clip_prompt": clip_prompt,
-                "t5_prompt": t5_prompt,
-                "out_path": str(stage_dir / f"char_plate_{sid}_{cid}.png"),
+                "clip_prompt": clip_p,
+                "t5_prompt": t5_p,
+                "out_path": str(out_p),
             }
         )
 
-    if not char_tasks:
-        return {}
-
-    eff_gpus = min(num_gpus, len(char_tasks))
-    ctx = mp.get_context("spawn")
-    q: mp.Queue = ctx.Queue()
-    shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
-    for i, item in enumerate(char_tasks):
-        shards[i % eff_gpus].append(item)
-
-    procs = [
-        ctx.Process(
-            target=_char_plate_worker,
-            args=(gid, shards[gid], image_model_id, width, height, steps, q),
-        )
-        for gid in range(eff_gpus)
-        if shards[gid]
-    ]
-    for p in procs:
-        p.start()
-    res_list = [q.get() for _ in procs]
-    for p in procs:
-        p.join()
-        if p.exitcode != 0:
-            raise RuntimeError(f"Character anchor worker exited with code {p.exitcode}")
-    merged: Dict[str, str] = {}
-    for item in res_list:
-        if "error" in item:
-            raise RuntimeError(f"Character anchor worker failed:\n{item['error']}")
-        merged.update(item["char_plates"])
-    return merged
+    return scene_tasks, char_tasks, scene_plate_paths, char_plate_paths
 
 
-def _wan_motion_prompt(shot: Shot) -> str:
-    """Build dedicated Wan 2.2 motion/acting instruction decoupled from SDXL aesthetic tags."""
+def _wan_motion_prompt(shot: Shot, style_desc: str) -> str:
+    """Build dedicated video motion/acting instruction decoupled from static Danbooru tags."""
     if shot.motion_prompt and shot.motion_prompt.strip():
         return (
-            f"{shot.motion_prompt.strip()}, consistent soft muted lighting, "
+            f"{shot.motion_prompt.strip()}, consistent lighting, "
             "steady exposure, no flicker, no glare"
         )
     return (
-        f"Zenless Zone Zero style 3D anime game cutscene cinematography, {shot.camera.movement} camera motion, "
-        "natural subtle character movement and blinking, consistent warm tungsten lighting, "
+        f"{style_desc}, {shot.camera.movement} camera motion, "
+        "natural subtle character movement and blinking, consistent lighting, "
         "steady exposure, no flicker, no glare"
     )
 
 
-def _to_uint8_frames(arr_like: Any):
-    import numpy as np
-
-    arr = np.asarray(arr_like)
-    if arr.dtype != np.uint8:
-        arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
-    return arr
-
-
-def _write_wan_clip(arr_like: Any, out_path: Path, fps: int, n_frames: int) -> int:
-    import imageio.v3 as iio
-
-    arr = _to_uint8_frames(arr_like)[:n_frames]
-    iio.imwrite(
-        str(out_path),
-        arr,
-        fps=fps,
-        codec="libx264",
-        pixelformat="yuv420p",
-    )
-    return int(arr.shape[0])
+def _compute_gpu_render_hash(
+    shot: Shot,
+    stage: RenderStage,
+    image_model_id: str,
+    video_model_id: str,
+    effective_video_backend: str,
+    rwkv_checkpoint: Optional[str],
+) -> str:
+    payload = {
+        "shot_hash": shot.content_hash(stage_override=stage),
+        "image_model_id": image_model_id,
+        "video_model_id": video_model_id if stage == RenderStage.FINAL else "",
+        "video_backend": effective_video_backend if stage == RenderStage.FINAL else "keyframe_only",
+        "rwkv_checkpoint": str(rwkv_checkpoint or "") if stage == RenderStage.FINAL else "",
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:20]
 
 
-def _render_wan_chained_clip(
-    vid_pipe: Any,
-    start_img: Any,
-    prompt: str,
-    neg_prompt: str,
-    width: int,
-    height: int,
-    target_frames: int,
-    max_seg_frames: int,
-    steps: int,
-    guidance_scale: float,
-    fps: int,
-    device: Any,
-    seed: int,
-    out_path: Path,
-):
-    """Generate a full-length video clip via multi-segment last-frame chaining (zero rewind loops)."""
-    import imageio.v3 as iio
-    import numpy as np
-    import torch
-    from PIL import Image
-
-    chunks = []
-    collected = 0
-    curr_img = start_img
-    seg_idx = 0
-
-    while collected < target_frames:
-        remaining = target_frames - collected
-        raw_need = remaining if seg_idx == 0 else remaining + 1
-        seg_frames = _snap_wan_frame_count(raw_need, min_frames=25, max_frames=max_seg_frames)
-        vgen = torch.Generator(device=device).manual_seed(seed + 7 + seg_idx * 13)
-        vid_out = vid_pipe(
-            image=curr_img,
-            prompt=prompt,
-            negative_prompt=neg_prompt,
-            height=height,
-            width=width,
-            num_frames=seg_frames,
-            num_inference_steps=steps,
-            guidance_scale=guidance_scale,
-            generator=vgen,
-        ).frames[0]
-        seg_arr = _to_uint8_frames(vid_out)
-        if seg_idx > 0 and seg_arr.shape[0] > 1:
-            seg_arr = seg_arr[1:]
-        chunks.append(seg_arr)
-        collected += int(seg_arr.shape[0])
-        curr_img = Image.fromarray(seg_arr[-1])
-        seg_idx += 1
-
-    full_arr = np.concatenate(chunks, axis=0)[:target_frames]
-    iio.imwrite(
-        str(out_path),
-        full_arr,
-        fps=fps,
-        codec="libx264",
-        pixelformat="yuv420p",
-    )
-    return int(full_arr.shape[0]), Image.fromarray(full_arr[-1])
+def _resolve_shot_video_backend(shot: Shot, cli_video_backend: str) -> VideoBackendKind:
+    """Allow per-shot `shot.render_policy.video_backend` routing when CLI uses default `wan22`."""
+    shot_vb = getattr(shot.render_policy, "video_backend", "wan22") or "wan22"
+    chosen = cli_video_backend if cli_video_backend != "wan22" else shot_vb
+    return VideoBackendKind(chosen)
 
 
-def _render_worker_impl(
+def _render_worker_process(
     gpu_id: int,
     shot_dicts: List[Dict[str, Any]],
+    my_scene_tasks: List[Dict[str, Any]],
+    my_char_tasks: List[Dict[str, Any]],
+    plate_width: int,
+    plate_height: int,
+    plate_barrier: Any,
     storyboard_json: str,
     stage_str: str,
     socket_path: str,
@@ -900,8 +602,76 @@ def _render_worker_impl(
     keep_image_model_resident: bool,
     out_queue: mp.Queue,
 ) -> None:
+    try:
+        _render_worker_impl(
+            gpu_id=gpu_id,
+            shot_dicts=shot_dicts,
+            my_scene_tasks=my_scene_tasks,
+            my_char_tasks=my_char_tasks,
+            plate_width=plate_width,
+            plate_height=plate_height,
+            plate_barrier=plate_barrier,
+            storyboard_json=storyboard_json,
+            stage_str=stage_str,
+            socket_path=socket_path,
+            stage_dir_str=stage_dir_str,
+            image_model_id=image_model_id,
+            video_model_id=video_model_id,
+            lora_paths=lora_paths,
+            wan_steps=wan_steps,
+            wan_max_frames=wan_max_frames,
+            wan_batch_size=wan_batch_size,
+            scene_plate_paths=scene_plate_paths,
+            char_plate_paths=char_plate_paths,
+            init_from_config=init_from_config,
+            video_backend_str=video_backend_str,
+            rwkv_checkpoint=rwkv_checkpoint,
+            rwkv_kernel_str=rwkv_kernel_str,
+            compile_video=compile_video,
+            keep_image_model_resident=keep_image_model_resident,
+            out_queue=out_queue,
+        )
+    except Exception:
+        # Abort barrier if another worker is waiting on Phase 0A/0B synchronization
+        if plate_barrier is not None and hasattr(plate_barrier, "abort"):
+            try:
+                plate_barrier.abort()
+            except Exception:
+                pass
+        out_queue.put({"gpu_id": gpu_id, "error": traceback.format_exc()})
+
+
+def _render_worker_impl(
+    gpu_id: int,
+    shot_dicts: List[Dict[str, Any]],
+    my_scene_tasks: List[Dict[str, Any]],
+    my_char_tasks: List[Dict[str, Any]],
+    plate_width: int,
+    plate_height: int,
+    plate_barrier: Any,
+    storyboard_json: str,
+    stage_str: str,
+    socket_path: str,
+    stage_dir_str: str,
+    image_model_id: str,
+    video_model_id: str,
+    lora_paths: List[str],
+    wan_steps: int,
+    wan_max_frames: int,
+    wan_batch_size: int,
+    scene_plate_paths: Dict[str, str],
+    char_plate_paths: Dict[str, str],
+    init_from_config: bool,
+    video_backend_str: str,
+    rwkv_checkpoint: Optional[str],
+    rwkv_kernel_str: str,
+    compile_video: bool,
+    keep_image_model_resident: bool,
+    out_queue: mp.Queue,
+) -> None:
+    import numpy as np
     import torch
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     is_rocm = getattr(torch.version, "hip", None) is not None
     if not is_rocm:
@@ -916,15 +686,16 @@ def _render_worker_impl(
     dtype = torch.bfloat16
 
     sb = Storyboard.model_validate_json(storyboard_json)
+    style_desc = _resolve_style_aesthetic(sb)
     stage = RenderStage(stage_str)
     stage_dir = Path(stage_dir_str)
     stage_dir.mkdir(parents=True, exist_ok=True)
     img_kind = detect_image_pipeline_kind(image_model_id)
-    video_backend_kind = VideoBackendKind(video_backend_str)
     wan_fps = detect_wan_native_fps(video_model_id)
     wan_cfg = 3.5 if wan_fps == 16 else 5.0
     use_ipc = bool(socket_path and Path(socket_path).exists())
 
+    # Load keyframe pipeline ONCE per resident worker process (serves Phase 0A + Phase 0B + Phase 1!)
     t_load0 = time.perf_counter()
     loaded_loras: set[str] = set()
     if img_kind == "flux_kontext":
@@ -946,11 +717,82 @@ def _render_worker_impl(
                 loaded_loras.add(adapter_name)
     load_sec = time.perf_counter() - t_load0
 
+    t_work0 = time.perf_counter()
+
+    # Phase 0A & 0B inside the resident worker pool (zero extra process spawns / model reloads!)
+    if img_kind == "flux_kontext":
+        with torch.inference_mode():
+            for idx, task in enumerate(my_scene_tasks):
+                gen = torch.Generator(device=device).manual_seed(9100 + gpu_id * 17 + idx)
+                img = _call_flux_kontext(
+                    pipe=img_pipe,
+                    clip_prompt=task["clip_prompt"],
+                    t5_prompt=task["t5_prompt"],
+                    width=plate_width,
+                    height=plate_height,
+                    steps=36,
+                    guidance_scale=3.5,
+                    generator=gen,
+                    ref_image=None,
+                )
+                out_p = Path(task["out_path"])
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                img.save(out_p)
+        if plate_barrier is not None:
+            plate_barrier.wait()
+
+        with torch.inference_mode():
+            for idx, task in enumerate(my_char_tasks):
+                ref_scene = Image.open(task["scene_plate_path"]).convert("RGB")
+                do_roundtrip = bool(task.get("mirror_roundtrip", False))
+                if do_roundtrip:
+                    ref_scene = ImageOps.mirror(ref_scene)
+                ref_arr = np.asarray(
+                    ref_scene.resize((plate_width, plate_height), Image.Resampling.BILINEAR),
+                    dtype=np.float32,
+                )
+                base_seed = 9300 + gpu_id * 23 + idx * 11
+                best_img = None
+                best_diff = -1.0
+                for retry_idx in range(3):
+                    gen = torch.Generator(device=device).manual_seed(base_seed + 77 * retry_idx)
+                    t5_use = task["t5_prompt"]
+                    if retry_idx > 0:
+                        t5_use = (
+                            "DRASTICALLY MOVE THE CAMERA BEHIND THE FOREGROUND LISTENER'S SHOULDER AND ZOOM IN CLOSE! "
+                            "Do not repeat the wide two-shot framing. "
+                            + t5_use
+                        )
+                    cand_img = _call_flux_kontext(
+                        pipe=img_pipe,
+                        clip_prompt=task["clip_prompt"],
+                        t5_prompt=t5_use,
+                        width=plate_width,
+                        height=plate_height,
+                        steps=36,
+                        guidance_scale=3.5,
+                        generator=gen,
+                        ref_image=ref_scene,
+                    )
+                    diff = float(np.mean(np.abs(np.asarray(cand_img, dtype=np.float32) - ref_arr)))
+                    if diff > best_diff:
+                        best_diff = diff
+                        best_img = cand_img
+                    if diff >= 22.0:
+                        break
+                if do_roundtrip and best_img is not None:
+                    best_img = ImageOps.mirror(best_img)
+                if best_img is not None:
+                    out_p = Path(task["out_path"])
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    best_img.save(out_p)
+        if plate_barrier is not None:
+            plate_barrier.wait()
+
     shot_results: List[Dict[str, Any]] = []
     pending_video: List[Dict[str, Any]] = []
     total_video_frames = 0
     video_backend_info: Dict[str, Any] = {}
-    t_work0 = time.perf_counter()
 
     ipc_ctx = EngineIpcClient(socket_path) if use_ipc else nullcontext(None)
     with ipc_ctx as ipc:
@@ -961,6 +803,7 @@ def _render_worker_impl(
         )
         for sdict in shot_dicts:
             shot = Shot.model_validate(sdict)
+            eff_vb_kind = _resolve_shot_video_backend(shot, video_backend_str)
             route = route_shot(
                 shot=shot,
                 project_meta=sb.project_meta,
@@ -984,7 +827,6 @@ def _render_worker_impl(
                 else:
                     img_pipe.disable_lora()
 
-            # Dimensions divisible by 32/16 for Wan 2.2 (1280x720 for A14B/Kontext, 1280x704 for TI2V-5B)
             if img_kind == "flux_kontext":
                 kf_w, kf_h = (1280, 720) if sb.project_meta.width >= sb.project_meta.height else (720, 1280)
             elif wan_fps == 16:
@@ -1000,8 +842,17 @@ def _render_worker_impl(
             best_job: Optional[Dict[str, Any]] = None
             best_qc_passed = False
             best_kf_png: Optional[Path] = None
+            best_kf_bytes = b""
             best_art_path = ""
             max_attempts = 1 + shot.render_policy.max_retries
+            r_hash = _compute_gpu_render_hash(
+                shot=shot,
+                stage=stage,
+                image_model_id=image_model_id,
+                video_model_id=video_model_id,
+                effective_video_backend=eff_vb_kind.value,
+                rwkv_checkpoint=rwkv_checkpoint,
+            )
 
             for attempt in range(1, max_attempts + 1):
                 t_shot0 = time.perf_counter()
@@ -1026,7 +877,7 @@ def _render_worker_impl(
                         and shot.shot_type == ShotType.ACTION
                         and any(kw in shot.prompt.lower() for kw in ("close-up", "insert", "macro"))
                     ):
-                        clip_p, t5_p = _style_b_macro_insert_prompts(shot, sb)
+                        clip_p, t5_p = _build_macro_insert_prompts(shot, sb, style_desc=style_desc)
                         kf_img = _call_flux_kontext(
                             pipe=img_pipe,
                             clip_prompt=clip_p,
@@ -1040,7 +891,7 @@ def _render_worker_impl(
                         )
                     elif char_anchor_path and Path(char_anchor_path).exists():
                         ref_char = Image.open(char_anchor_path).convert("RGB")
-                        clip_p, t5_p = _kontext_shot_prompts(shot, sb, has_char_anchor=True)
+                        clip_p, t5_p = _kontext_shot_prompts(shot, sb, style_desc=style_desc, has_char_anchor=True)
                         kf_img = _call_flux_kontext(
                             pipe=img_pipe,
                             clip_prompt=clip_p,
@@ -1054,7 +905,7 @@ def _render_worker_impl(
                         )
                     elif plate_path and Path(plate_path).exists():
                         ref_plate = Image.open(plate_path).convert("RGB")
-                        clip_p, t5_p = _kontext_shot_prompts(shot, sb, has_char_anchor=False)
+                        clip_p, t5_p = _kontext_shot_prompts(shot, sb, style_desc=style_desc, has_char_anchor=False)
                         kf_img = _call_flux_kontext(
                             pipe=img_pipe,
                             clip_prompt=clip_p,
@@ -1067,7 +918,7 @@ def _render_worker_impl(
                             ref_image=ref_plate,
                         )
                     else:
-                        clip_p, t5_p = _kontext_shot_prompts(shot, sb, has_char_anchor=False)
+                        clip_p, t5_p = _kontext_shot_prompts(shot, sb, style_desc=style_desc, has_char_anchor=False)
                         kf_img = _call_flux_kontext(
                             pipe=img_pipe,
                             clip_prompt=clip_p,
@@ -1124,7 +975,6 @@ def _render_worker_impl(
                         shm_h = ipc_resp.keyframe_shm.height
                     artifact_out_path = ipc_resp.output_artifact_path
                 else:
-                    # Direct Python-native resident path: zero PPM disk roundtrip & zero C++ IPC overhead
                     kf_rgb = kf_img.convert("RGB")
                     kf_rgb.save(keyframe_png)
                     rgb_bytes = kf_rgb.tobytes()
@@ -1149,7 +999,7 @@ def _render_worker_impl(
                     "stage": stage.value,
                     "logical_device_id": gpu_id,
                     "model_id": (
-                        f"{video_backend_kind.value}:{video_model_id}"
+                        f"{eff_vb_kind.value}:{video_model_id}"
                         if stage == RenderStage.FINAL
                         else image_model_id
                     ),
@@ -1159,13 +1009,14 @@ def _render_worker_impl(
                     "qc_report": qc_rep.model_dump(mode="json"),
                     "needs_human_review": not qc_rep.passed,
                     "artifact_path": artifact_out_path,
-                    "render_hash": shot.content_hash(stage_override=stage),
+                    "render_hash": r_hash,
                     "elapsed_ms": elapsed_ms,
                 }
                 if best_job is None or qc_rep.score >= best_job["qc_report"]["score"]:
                     best_job = cand
                     best_qc_passed = qc_rep.passed
                     best_kf_png = keyframe_png
+                    best_kf_bytes = rgb_bytes
                     best_art_path = artifact_out_path
                 if qc_rep.passed:
                     break
@@ -1181,7 +1032,9 @@ def _render_worker_impl(
                     {
                         "result_idx": idx_in_res,
                         "shot": shot,
+                        "video_backend_kind": eff_vb_kind,
                         "kf_graded": Image.open(src_kf).convert("RGB"),
+                        "kf_bytes": best_kf_bytes,
                         "keyframe_png": best_kf_png,
                         "wan_frames": target_frames,
                         "kf_w": kf_w,
@@ -1191,33 +1044,65 @@ def _render_worker_impl(
                 )
 
     if stage == RenderStage.FINAL and pending_video:
-        if not keep_image_model_resident:
+        # 96GB VRAM Guard: Dual-Expert Wan2.2-I2V-A14B (~69GB) + FLUX.1-Kontext (~34GB) = ~103GB > 96GB!
+        # Automatically evict `img_pipe` if remaining free VRAM cannot safely fit the video pipeline.
+        need_vram_gb = 74.0 if wan_fps == 16 else 26.0
+        free_vram_gb = 0.0
+        try:
+            free_vram_gb = torch.cuda.mem_get_info(device)[0] / (1024.0 ** 3)
+        except Exception:
+            pass
+        if (not keep_image_model_resident) or (free_vram_gb < need_vram_gb):
+            if keep_image_model_resident and free_vram_gb < need_vram_gb:
+                print(
+                    f"[INFO] GPU {gpu_id} auto-evicting keyframe model before 14B video stage "
+                    f"(free_vram={free_vram_gb:.1f}GB < required={need_vram_gb:.1f}GB)."
+                )
             del img_pipe
             torch.cuda.empty_cache()
 
-        t_wload0 = time.perf_counter()
-        v_cfg = VideoBackendConfig(
-            backend=video_backend_kind,
-            model_id=video_model_id,
-            rwkv_checkpoint=rwkv_checkpoint,
-            kernel_backend=KernelBackend(rwkv_kernel_str),
-            compile_model=compile_video,
-            init_from_config=init_from_config,
-            enable_vae_tiling=True,
-            bf16_locked=is_rocm,
-        )
-        video_engine = create_video_backend(v_cfg)
-        video_backend_info = video_engine.load(device=device, dtype=dtype)
-        load_sec += time.perf_counter() - t_wload0
+        # Lazy cache of loaded VideoGeneratorBackend(s) on this worker (supports per-shot routing if mixed)
+        loaded_engines: Dict[VideoBackendKind, VideoGeneratorBackend] = {}
 
-        eff_wbs = max(1, wan_batch_size)
+        def _get_video_engine(vb_kind: VideoBackendKind) -> VideoGeneratorBackend:
+            nonlocal load_sec
+            if vb_kind in loaded_engines:
+                return loaded_engines[vb_kind]
+            # Unload previous video engine if switching backend on the same GPU
+            for old_eng in list(loaded_engines.values()):
+                old_eng.unload()
+            loaded_engines.clear()
+
+            t_w0 = time.perf_counter()
+            v_cfg = VideoBackendConfig(
+                backend=vb_kind,
+                model_id=video_model_id,
+                rwkv_checkpoint=rwkv_checkpoint,
+                kernel_backend=KernelBackend(rwkv_kernel_str),
+                compile_model=compile_video,
+                init_from_config=init_from_config,
+                enable_vae_tiling=True,
+                bf16_locked=is_rocm,
+            )
+            eng = create_video_backend(v_cfg)
+            info = eng.load(device=device, dtype=dtype)
+            video_backend_info[vb_kind.value] = info
+            load_sec += time.perf_counter() - t_w0
+            loaded_engines[vb_kind] = eng
+            return eng
+
+        eff_wbs = 1 if (wan_fps == 16) else max(1, wan_batch_size)
         prev_final_img = None
         prev_video_state = None
+        prev_vb_kind: Optional[VideoBackendKind] = None
         has_any_chain = any(item["shot"].chain_from_prev for item in pending_video)
 
         idx_ptr = 0
         while idx_ptr < len(pending_video):
             item0 = pending_video[idx_ptr]
+            vb0: VideoBackendKind = item0["video_backend_kind"]
+            video_engine = _get_video_engine(vb0)
+
             batch = pending_video[idx_ptr : idx_ptr + eff_wbs]
             bw, bh = item0["kf_w"], item0["kf_h"]
             can_batch = (
@@ -1225,7 +1110,8 @@ def _render_worker_impl(
                 and not has_any_chain
                 and len(batch) > 1
                 and all(
-                    it["kf_w"] == bw
+                    it["video_backend_kind"] == vb0
+                    and it["kf_w"] == bw
                     and it["kf_h"] == bh
                     and it["wan_frames"] <= wan_max_frames
                     for it in batch
@@ -1239,7 +1125,7 @@ def _render_worker_impl(
                         VideoGenRequest(
                             shot_id=it["shot"].shot_id,
                             start_image=it["kf_graded"],
-                            prompt=_wan_motion_prompt(it["shot"]),
+                            prompt=_wan_motion_prompt(it["shot"], style_desc=style_desc),
                             negative_prompt=_WAN_VIDEO_NEG,
                             width=bw,
                             height=bh,
@@ -1255,10 +1141,18 @@ def _render_worker_impl(
                     batch_res = video_engine.generate_batch(batch_reqs)
                     batch_ms = int((time.perf_counter() - t_b0) * 1000)
                     per_item_ms = max(1, batch_ms // len(batch))
-                    for bi, (it, vres) in enumerate(zip(batch, batch_res)):
-                        del bi
-                        shot_results[it["result_idx"]]["artifact_path"] = str(vres.out_path)
-                        shot_results[it["result_idx"]]["elapsed_ms"] += per_item_ms
+                    for it, vres in zip(batch, batch_res):
+                        vid_qc = evaluate_video_clip_qc(
+                            shot=it["shot"],
+                            video_source=vres.out_path,
+                            keyframe_rgb=it["kf_bytes"],
+                            attempt=shot_results[it["result_idx"]]["attempts"],
+                        )
+                        sr = shot_results[it["result_idx"]]
+                        sr["artifact_path"] = str(vres.out_path)
+                        sr["elapsed_ms"] += per_item_ms
+                        sr["qc_report"] = vid_qc.model_dump(mode="json")
+                        sr["needs_human_review"] = not vid_qc.passed
                         total_video_frames += vres.num_frames
                     ran_batched = True
                     idx_ptr += len(batch)
@@ -1276,13 +1170,13 @@ def _render_worker_impl(
 
                 incoming_state = (
                     prev_video_state
-                    if (is_chained and video_engine.supports_state_passing)
+                    if (is_chained and prev_vb_kind == vb0 and video_engine.supports_state_passing)
                     else None
                 )
                 req = VideoGenRequest(
                     shot_id=item["shot"].shot_id,
                     start_image=start_img,
-                    prompt=_wan_motion_prompt(item["shot"]),
+                    prompt=_wan_motion_prompt(item["shot"], style_desc=style_desc),
                     negative_prompt=_WAN_VIDEO_NEG,
                     width=item["kf_w"],
                     height=item["kf_h"],
@@ -1297,14 +1191,24 @@ def _render_worker_impl(
                 vres = video_engine.generate_clip(req)
                 prev_final_img = vres.last_frame
                 prev_video_state = vres.next_state
-                shot_results[item["result_idx"]]["artifact_path"] = str(vres.out_path)
-                shot_results[item["result_idx"]]["elapsed_ms"] += int(
-                    (time.perf_counter() - t_i0) * 1000
+                prev_vb_kind = vb0
+
+                vid_qc = evaluate_video_clip_qc(
+                    shot=item["shot"],
+                    video_source=vres.out_path,
+                    keyframe_rgb=start_img.convert("RGB").tobytes(),
+                    attempt=shot_results[item["result_idx"]]["attempts"],
                 )
+                sr = shot_results[item["result_idx"]]
+                sr["artifact_path"] = str(vres.out_path)
+                sr["elapsed_ms"] += int((time.perf_counter() - t_i0) * 1000)
+                sr["qc_report"] = vid_qc.model_dump(mode="json")
+                sr["needs_human_review"] = not vid_qc.passed
                 total_video_frames += vres.num_frames
                 idx_ptr += 1
 
-        video_engine.unload()
+        for eng in loaded_engines.values():
+            eng.unload()
 
     torch.cuda.synchronize(device)
     work_sec = time.perf_counter() - t_work0
@@ -1316,7 +1220,7 @@ def _render_worker_impl(
             "work_sec": round(work_sec, 2),
             "peak_vram_mb": round(peak_vram_mb, 1),
             "video_frames": total_video_frames,
-            "video_backend": video_backend_kind.value,
+            "video_backend": video_backend_str,
             "video_backend_info": video_backend_info,
             "results": shot_results,
         }
@@ -1342,37 +1246,73 @@ def render_storyboard_4gpu(
     rwkv_kernel: str = "auto",
     compile_video: bool = False,
     keep_image_model_resident: bool = False,
+    gpu_ids: Optional[List[int]] = None,
 ) -> tuple[StageRunSummary, Dict[str, Any]]:
     """Execute multi-GPU resident Diffusers + pluggable VideoGeneratorBackend (Wan 2.2 / RWKV-7)."""
+    import torch
+
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    active_gpu_ids = list(gpu_ids) if gpu_ids else list(range(max(1, num_gpus)))
     proj_root = Path(project_dir)
     stage_dir = proj_root / stage.value
     stage_dir.mkdir(parents=True, exist_ok=True)
+    cache_index_path = stage_dir / "render_cache.json"
+    cache_index: Dict[str, Any] = {}
+    if cache_index_path.exists():
+        try:
+            cache_index = json.loads(cache_index_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache_index = {}
 
     flat_results: Dict[str, RenderJobResult] = {}
     shots_to_render: List[Shot] = []
     cache_hits = 0
 
     for shot in storyboard.shots:
-        if only_shot_ids is not None and shot.shot_id not in only_shot_ids:
-            existing_art = (
-                stage_dir / f"{shot.shot_id}.mp4"
+        eff_vb = _resolve_shot_video_backend(shot, video_backend).value
+        expected_hash = _compute_gpu_render_hash(
+            shot=shot,
+            stage=stage,
+            image_model_id=image_model_id,
+            video_model_id=video_model_id,
+            effective_video_backend=eff_vb,
+            rwkv_checkpoint=rwkv_checkpoint,
+        )
+        cached_entry = cache_index.get(shot.shot_id)
+        can_try_cache = (only_shot_ids is not None and shot.shot_id not in only_shot_ids) or (
+            only_shot_ids is None and cached_entry is not None
+        )
+
+        if can_try_cache:
+            candidates = (
+                [stage_dir / f"{shot.shot_id}.mp4"]
                 if stage == RenderStage.FINAL
-                else stage_dir / f"{shot.shot_id}_keyframe.ppm"
+                else [stage_dir / f"{shot.shot_id}_keyframe.png", stage_dir / f"{shot.shot_id}_keyframe.ppm"]
             )
-            if existing_art.exists():
+            existing_art = next((p for p in candidates if p.exists()), None)
+            hash_matches = (
+                cached_entry is not None and cached_entry.get("render_hash") == expected_hash
+            ) or (only_shot_ids is not None and shot.shot_id not in only_shot_ids and cached_entry is None)
+
+            if existing_art is not None and hash_matches:
                 cache_hits += 1
+                qc_obj = (
+                    QCReport.model_validate(cached_entry["qc_report"])
+                    if (cached_entry and "qc_report" in cached_entry)
+                    else QCReport(shot_id=shot.shot_id, attempt=0, passed=True, score=0.95)
+                )
                 flat_results[shot.shot_id] = RenderJobResult(
                     shot_id=shot.shot_id,
                     stage=stage.value,
-                    logical_device_id=0,
-                    model_id=video_model_id if stage == RenderStage.FINAL else image_model_id,
+                    logical_device_id=int(cached_entry.get("logical_device_id", 0)) if cached_entry else 0,
+                    model_id=(f"{eff_vb}:{video_model_id}" if stage == RenderStage.FINAL else image_model_id),
                     effective_precision="bf16",
                     cache_hit=True,
                     attempts=0,
-                    qc_report=QCReport(shot_id=shot.shot_id, attempt=0, passed=True, score=0.95),
-                    needs_human_review=False,
+                    qc_report=qc_obj,
+                    needs_human_review=not qc_obj.passed,
                     artifact_path=str(existing_art),
-                    render_hash=shot.content_hash(stage_override=stage),
+                    render_hash=expected_hash,
                     elapsed_ms=0,
                 )
                 continue
@@ -1386,29 +1326,7 @@ def render_storyboard_4gpu(
     total_video_frames = 0
     if shots_to_render:
         img_kind = detect_image_pipeline_kind(image_model_id)
-        scene_plate_paths: Dict[str, str] = {}
-        char_plate_paths: Dict[str, str] = {}
-        if img_kind == "flux_kontext":
-            pw, ph = (1280, 720) if storyboard.project_meta.width >= storyboard.project_meta.height else (720, 1280)
-            scene_plate_paths = _generate_scene_plates_flux(
-                storyboard=storyboard,
-                image_model_id=image_model_id,
-                stage_dir=stage_dir,
-                num_gpus=num_gpus,
-                width=pw,
-                height=ph,
-                steps=36,
-            )
-            char_plate_paths = _generate_char_anchor_plates_flux(
-                storyboard=storyboard,
-                scene_plate_paths=scene_plate_paths,
-                image_model_id=image_model_id,
-                stage_dir=stage_dir,
-                num_gpus=num_gpus,
-                width=pw,
-                height=ph,
-                steps=36,
-            )
+        pw, ph = (1280, 720) if storyboard.project_meta.width >= storyboard.project_meta.height else (720, 1280)
 
         # Group chain_from_prev shots with their predecessor onto the same GPU shard
         chain_groups: List[List[Shot]] = []
@@ -1418,20 +1336,47 @@ def render_storyboard_4gpu(
             else:
                 chain_groups.append([s])
 
-        eff_gpus = min(num_gpus, len(chain_groups))
+        scene_tasks: List[Dict[str, Any]] = []
+        char_tasks: List[Dict[str, Any]] = []
+        scene_plate_paths: Dict[str, str] = {}
+        char_plate_paths: Dict[str, str] = {}
+        if img_kind == "flux_kontext":
+            scene_tasks, char_tasks, scene_plate_paths, char_plate_paths = _plan_flux_plates(
+                storyboard=storyboard,
+                shots_to_render=shots_to_render,
+                stage_dir=stage_dir,
+            )
+
+        eff_gpus = min(len(active_gpu_ids), max(len(chain_groups), len(scene_tasks), len(char_tasks), 1))
+        chosen_gpus = active_gpu_ids[:eff_gpus]
         ctx = mp.get_context("spawn")
         q: mp.Queue = ctx.Queue()
-        shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
+        plate_barrier = ctx.Barrier(eff_gpus) if (img_kind == "flux_kontext" and eff_gpus > 1) else None
+
+        shot_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
         for gi, grp in enumerate(chain_groups):
             for s in grp:
-                shards[gi % eff_gpus].append(s.model_dump(mode="json"))
+                shot_shards[gi % eff_gpus].append(s.model_dump(mode="json"))
+
+        scene_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
+        for si, st in enumerate(scene_tasks):
+            scene_shards[si % eff_gpus].append(st)
+
+        char_shards: List[List[Dict[str, Any]]] = [[] for _ in range(eff_gpus)]
+        for ci, ct in enumerate(char_tasks):
+            char_shards[ci % eff_gpus].append(ct)
 
         procs = [
             ctx.Process(
                 target=_render_worker_process,
                 args=(
-                    gid,
-                    shards[gid],
+                    chosen_gpus[slot],
+                    shot_shards[slot],
+                    scene_shards[slot],
+                    char_shards[slot],
+                    pw,
+                    ph,
+                    plate_barrier,
                     sb_json,
                     stage.value,
                     str(socket_path) if socket_path else "",
@@ -1453,8 +1398,7 @@ def render_storyboard_4gpu(
                     q,
                 ),
             )
-            for gid in range(eff_gpus)
-            if shards[gid]
+            for slot in range(eff_gpus)
         ]
 
         t0 = time.perf_counter()
@@ -1476,14 +1420,24 @@ def render_storyboard_4gpu(
                 r_copy = dict(r)
                 r_copy["qc_report"] = QCReport.model_validate(r["qc_report"])
                 flat_results[r["shot_id"]] = RenderJobResult(**r_copy)
+                cache_index[r["shot_id"]] = {
+                    "render_hash": r["render_hash"],
+                    "logical_device_id": r["logical_device_id"],
+                    "effective_precision": r["effective_precision"],
+                    "artifact_path": r["artifact_path"],
+                    "needs_human_review": r["needs_human_review"],
+                    "qc_report": r["qc_report"],
+                }
+
+        cache_index_path.write_text(json.dumps(cache_index, indent=2), encoding="utf-8")
 
     ordered = [flat_results[s.shot_id] for s in storyboard.shots]
     summary = StageRunSummary(
         project_id=storyboard.project_meta.project_id,
         stage=stage.value,
-        backend="cuda",
-        logical_gpu_count=num_gpus,
-        full_precision_bf16_locked=False,
+        backend="rocm" if is_rocm else "cuda",
+        logical_gpu_count=len(active_gpu_ids),
+        full_precision_bf16_locked=is_rocm,
         total_shots=len(storyboard.shots),
         cache_hits=cache_hits,
         rendered_count=len(shots_to_render),
@@ -1492,9 +1446,11 @@ def render_storyboard_4gpu(
     )
     perf = {
         "stage": stage.value,
+        "backend": "rocm_bf16" if is_rocm else "cuda_bf16",
         "video_backend": video_backend,
         "weight_mode": "exact_arch_from_config_benchmark" if init_from_config else "pretrained_safetensors",
-        "num_gpus": num_gpus,
+        "num_gpus": len(active_gpu_ids),
+        "gpu_ids": active_gpu_ids,
         "wall_sec": round(wall_sec, 2),
         "total_shots": len(ordered),
         "total_video_frames": total_video_frames,
