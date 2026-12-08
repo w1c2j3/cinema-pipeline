@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "cinema-pipeline"
 version = "0.2.0"
@@ -25,6 +29,9 @@ gpu = [
 fla = [
     "flash-linear-attention>=0.2.0",
 ]
+
+[tool.setuptools.packages.find]
+include = ["assets*", "ingestion*", "models*", "qc_and_post*", "schemas*", "training*", "workers*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
