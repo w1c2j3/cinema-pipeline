@@ -245,7 +245,7 @@ def load_wan22_single_expert(
             subfolder=target_expert,
             torch_dtype=dtype,
             local_files_only=is_local,
-        ).to(device=device, dtype=dtype)
+        ).to(device)
         return trans, meta
 
     sub_dir = Path(model_id) / target_expert

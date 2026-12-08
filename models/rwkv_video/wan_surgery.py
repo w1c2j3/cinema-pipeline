@@ -399,8 +399,11 @@ def fuse_rwkv7_into_wan_transformer(
             context=context,
             is_first_rwkv_layer=(idx == first_rwkv_idx),
         )
-        if target_device is not None or target_dtype is not None:
-            rwkv_mod = rwkv_mod.to(device=target_device, dtype=target_dtype)
+        orig_to_q = getattr(orig_attn, "to_q", None)
+        block_device = orig_to_q.weight.device if (orig_to_q is not None and hasattr(orig_to_q, "weight")) else target_device
+        block_dtype = orig_to_q.weight.dtype if (orig_to_q is not None and hasattr(orig_to_q, "weight")) else target_dtype
+        if block_device is not None or block_dtype is not None:
+            rwkv_mod = rwkv_mod.to(device=block_device, dtype=block_dtype)
 
         if config.warm_start_from_wan and rwkv_mod.init_from_wan_attention(orig_attn):
             warm_started += 1
