@@ -1017,16 +1017,26 @@ def triton_fused_wkv7(
 
             if num_vtiles == 1:
                 dr = dr_part[0].to(dtype=dt)
+                del dr_part
                 dw = dw_part[0].to(dtype=dt)
+                del dw_part
                 dk = dk_part[0].to(dtype=dt)
+                del dk_part
                 da = da_part[0].to(dtype=dt)
+                del da_part
                 db = db_part[0].to(dtype=dt)
+                del db_part
             else:
-                dr = dr_part.float().sum(dim=0).to(dtype=dt)
-                dw = dw_part.float().sum(dim=0).to(dtype=dt)
-                dk = dk_part.float().sum(dim=0).to(dtype=dt)
-                da = da_part.float().sum(dim=0).to(dtype=dt)
-                db = db_part.float().sum(dim=0).to(dtype=dt)
+                dr = torch.sum(dr_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                del dr_part
+                dw = torch.sum(dw_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                del dw_part
+                dk = torch.sum(dk_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                del dk_part
+                da = torch.sum(da_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                del da_part
+                db = torch.sum(db_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                del db_part
 
             drk = (
                 drk_part.sum(dim=0).view(bsz, n_heads, head_dim).sum(dim=0).to(dtype=dt)

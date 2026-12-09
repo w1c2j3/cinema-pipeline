@@ -421,9 +421,10 @@ def main() -> None:
     if use_grad_ckpt and hasattr(student, "enable_gradient_checkpointing"):
         student.enable_gradient_checkpointing()
 
-    # In Stage 1 immediate layer-wise backward, skip DDP wrapper and all_reduce RWKV grads directly after sweep
-    use_ddp = bool(world_size > 1 and args.stage == "flow")
-    ddp_model = DDP(student, device_ids=[local_rank], find_unused_parameters=False) if use_ddp else student
+    # Zero-bucket distributed gradient sync: avoid DDP's permanent +10.0 GiB gradient bucket duplication
+    # on 40-layer 5.34B-param pure_rwkv while keeping full ZeRO-1 optimizer state sharding!
+    use_ddp = False
+    ddp_model = student
     proj_params: List[Any] = []
     ctrl_decay_params: List[Any] = []
     ctrl_nodecay_params: List[Any] = []
@@ -868,6 +869,11 @@ def main() -> None:
 
                 loss.backward()
                 step_loss_val = float(loss.detach().item())
+
+            if world_size > 1 and dist.is_initialized() and not use_ddp:
+                for p in trainable_params:
+                    if p.grad is not None:
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         opt.step()
