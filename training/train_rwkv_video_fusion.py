@@ -57,16 +57,56 @@ def resolve_expert_timestep_bounds(
       - `transformer_2` (low-noise expert) runs for `t < 900` (`sigma in [0.02, 0.90)`, ~75% of steps).
     """
     b = max(0.10, min(0.98, float(moe_boundary)))
-    hi_cap = max(b + 0.005, 0.995) if b >= 0.95 else 0.995
+    hi_cap = 0.9995
     if expert_role == "high_noise":
         return (b, hi_cap)
     if expert_role == "low_noise":
         return (0.005, b)
     if expert_role == "unified" or not has_dual_moe:
-        return (0.005, 0.995)
+        return (0.005, hi_cap)
     if target_expert == "transformer_2":
         return (0.005, b)
     return (b, hi_cap)
+
+
+def build_unipc_expert_schedule_sigmas(
+    num_inference_steps: int,
+    flow_shift: float,
+    sigma_min: float,
+    sigma_max: float,
+    is_high_noise_expert: bool,
+) -> tuple[List[float], List[float]]:
+    """Compute exact discrete UniPC inference sigmas in `[sigma_min, sigma_max]` and importance weights.
+
+    Directly covers Step-0 `t=999` (`sigma=0.999`) for `transformer` and final refinement steps
+    `t=410, 301, 168` for `transformer_2` where CFG=5.5 magnifies velocity discrepancies.
+    """
+    import numpy as np
+
+    n = max(4, int(num_inference_steps))
+    s = max(1.0, float(flow_shift))
+    raw_sigmas = np.linspace(1.0, 1.0 / 1000.0, n + 1)[:-1]
+    shifted = (s * raw_sigmas) / (1.0 + (s - 1.0) * raw_sigmas)
+    t_ints = np.round(shifted * 999.0).clip(1.0, 999.0)
+    exact_sigmas = (t_ints / 1000.0).tolist()
+
+    if is_high_noise_expert:
+        filt = [sg for sg in exact_sigmas if sg >= sigma_min - 1e-4]
+    else:
+        filt = [sg for sg in exact_sigmas if sigma_min - 1e-4 <= sg < sigma_max - 1e-4]
+    if not filt:
+        return ([], [])
+
+    weights: List[float] = []
+    for sg in filt:
+        if is_high_noise_expert:
+            # Oversample Step-0 `t=999` and Step-1 `t=978` where macro-motion trajectories initialize from pure noise
+            w = 3.0 if sg >= 0.995 else (2.0 if sg >= 0.970 else 1.1)
+        else:
+            # Oversample low-noise final refinement steps (`t <= 420`, especially `t = 301, 168`)
+            w = 4.0 if sg <= 0.20 else (3.0 if sg <= 0.35 else (2.0 if sg <= 0.45 else 1.0))
+        weights.append(w)
+    return (filt, weights)
 
 
 def sample_flow_shifted_sigmas(
@@ -159,7 +199,36 @@ def main() -> None:
         "--cfg-neg-prob",
         type=float,
         default=0.25,
-        help="Probability of training on CFG negative_prompt embeddings so 3.5*v_pos - 2.5*v_neg stays sharp",
+        help="Probability of single-pass negative_prompt training when paired CFG is not active",
+    )
+    parser.add_argument(
+        "--paired-cfg-prob",
+        type=float,
+        default=0.50,
+        help="Probability in Stage 2 of memory-neutral Paired CFG Guidance-Vector Distillation on same (noisy, t)",
+    )
+    parser.add_argument(
+        "--cfg-distill-scale",
+        type=float,
+        default=5.5,
+        help="CFG guidance scale w used in Paired CFG distillation `v_neg + w * (v_pos - v_neg)`",
+    )
+    parser.add_argument(
+        "--unipc-steps",
+        type=int,
+        default=16,
+        help="Target inference UniPC steps whose exact discrete timesteps are mixed into training",
+    )
+    parser.add_argument(
+        "--unipc-schedule-prob",
+        type=float,
+        default=0.65,
+        help="Probability of sampling exact discrete UniPC inference timesteps (including t=999 & t=168)",
+    )
+    parser.add_argument(
+        "--unfreeze-pinned-proj",
+        action="store_true",
+        help="Unfreeze dense rkvg_proj/o_proj on pinned layers too (use with 2+ GPU ZeRO-1 for full 40/40 layer co-adaptation!)",
     )
     parser.add_argument(
         "--ctrl-lr-mult",
@@ -327,9 +396,15 @@ def main() -> None:
                     p.requires_grad_(False)
         active_replaced_count = len(replaced_set - preloaded_layers)
     else:
-        if args.stage == "flow" and pinned_layers and (pinned_layers < replaced_set):
-            # Preserve dense QKVG/O matrices on already-Stage-2-converged layers while co-adapting all 40 layers'
-            # decay/ICLR/v_first/token-shift/RMSNorm/GroupNorm/gate parameters (saves 36 GiB AdamW VRAM on 14B 40L!).
+        if (
+            args.stage == "flow"
+            and pinned_layers
+            and (pinned_layers < replaced_set)
+            and not args.unfreeze_pinned_proj
+        ):
+            # Single-GPU VRAM saver: freeze dense QKVG/O on already-converged layers (-36 GiB AdamW VRAM).
+            # When 2+ GPUs run with `--unfreeze-pinned-proj`, ZeRO-1 shards AdamW states across ranks so ALL 40/40
+            # layers co-adapt 100% of rkvg_proj + o_proj end-to-end!
             blocks_list = getattr(student, "blocks", [])
             for l_idx in pinned_layers:
                 if 0 <= l_idx < len(blocks_list):
@@ -392,16 +467,27 @@ def main() -> None:
     param_groups = [
         g
         for g in (
-            {"params": proj_params, "lr": args.lr, "base_lr": args.lr, "weight_decay": 1e-2},
-            {"params": ctrl_decay_params, "lr": ctrl_lr, "base_lr": ctrl_lr, "weight_decay": 1e-2},
-            {"params": ctrl_nodecay_params, "lr": ctrl_lr, "base_lr": ctrl_lr, "weight_decay": 0.0},
-            {"params": pin_proj_params, "lr": args.lr * pin_mult, "base_lr": args.lr * pin_mult, "weight_decay": 1e-2},
-            {"params": pin_ctrl_decay_params, "lr": ctrl_lr * pin_mult, "base_lr": ctrl_lr * pin_mult, "weight_decay": 1e-2},
-            {"params": pin_ctrl_nodecay_params, "lr": ctrl_lr * pin_mult, "base_lr": ctrl_lr * pin_mult, "weight_decay": 0.0},
+            {"params": proj_params, "lr": args.lr, "weight_decay": 1e-2},
+            {"params": ctrl_decay_params, "lr": ctrl_lr, "weight_decay": 1e-2},
+            {"params": ctrl_nodecay_params, "lr": ctrl_lr, "weight_decay": 0.0},
+            {"params": pin_proj_params, "lr": args.lr * pin_mult, "weight_decay": 1e-2},
+            {"params": pin_ctrl_decay_params, "lr": ctrl_lr * pin_mult, "weight_decay": 1e-2},
+            {"params": pin_ctrl_nodecay_params, "lr": ctrl_lr * pin_mult, "weight_decay": 0.0},
         )
         if g["params"]
     ]
-    opt = torch.optim.AdamW(param_groups, lr=args.lr, fused=(not is_rocm))
+    base_lrs = [float(g["lr"]) for g in param_groups]
+    if world_size > 1 and dist.is_initialized():
+        from torch.distributed.optim import ZeroRedundancyOptimizer
+
+        opt = ZeroRedundancyOptimizer(
+            param_groups,
+            optimizer_class=torch.optim.AdamW,
+            lr=args.lr,
+            fused=(not is_rocm),
+        )
+    else:
+        opt = torch.optim.AdamW(param_groups, lr=args.lr, fused=(not is_rocm))
 
     sigma_min, sigma_max = resolve_expert_timestep_bounds(
         target_expert=args.target_expert,
@@ -417,6 +503,13 @@ def main() -> None:
     eff_state_pass_prob = 0.0 if is_high_noise_moe_expert else float(args.state_pass_prob)
     if is_high_noise_moe_expert and vel_w > 0.0:
         vel_w = max(vel_w, 0.96)
+    unipc_sigmas, unipc_weights = build_unipc_expert_schedule_sigmas(
+        num_inference_steps=args.unipc_steps,
+        flow_shift=eff_flow_shift,
+        sigma_min=sigma_min,
+        sigma_max=sigma_max,
+        is_high_noise_expert=is_high_noise_moe_expert,
+    )
     num_replaced = max(1, active_replaced_count)
 
     # Rank-synchronized shape-bucketed batch scheduler so all DDP ranks process identical (T, H, W) shapes per step
@@ -453,8 +546,12 @@ def main() -> None:
         # Smooth Cosine Annealing LR decay down to 8% of initial LR to prevent end-of-training patch jitter
         cos_prog = step / max(1, args.steps - 1)
         lr_mult = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * cos_prog))
-        for pg in opt.param_groups:
-            pg["lr"] = float(pg["base_lr"]) * lr_mult
+        for gi, pg in enumerate(opt.param_groups):
+            pg["lr"] = base_lrs[min(gi, len(base_lrs) - 1)] * lr_mult
+        inner_opt = getattr(opt, "optim", None)
+        if inner_opt is not None and hasattr(inner_opt, "param_groups"):
+            for gi, pg in enumerate(inner_opt.param_groups):
+                pg["lr"] = base_lrs[min(gi, len(base_lrs) - 1)] * lr_mult
 
         state_bank.reset()
         ctx.force_teacher_only = False
@@ -580,13 +677,17 @@ def main() -> None:
             ctx.capture_state = False
 
         noise = torch.randn_like(lat_b)
-        sigma = sample_flow_shifted_sigmas(
-            batch_size=len(idx_list),
-            sigma_min=sigma_min,
-            sigma_max=sigma_max,
-            flow_shift=eff_flow_shift,
-            device=device,
-        )
+        if unipc_sigmas and args.unipc_schedule_prob > 0.0 and rank_rng.random() < args.unipc_schedule_prob:
+            chosen = rank_rng.choices(unipc_sigmas, weights=unipc_weights, k=len(idx_list))
+            sigma = torch.tensor(chosen, device=device, dtype=torch.float32)
+        else:
+            sigma = sample_flow_shifted_sigmas(
+                batch_size=len(idx_list),
+                sigma_min=sigma_min,
+                sigma_max=sigma_max,
+                flow_shift=eff_flow_shift,
+                device=device,
+            )
         t_val = (sigma * 1000.0).to(dtype=dtype)
         s_view = sigma.view(-1, 1, 1, 1, 1).to(dtype=dtype)
         noisy = (1.0 - s_view) * lat_b + s_view * noise
@@ -640,50 +741,133 @@ def main() -> None:
                 pinned_min_alpha=0.85,
             )
 
-            teacher_pred = None
-            if use_bridge and vel_w > 0.0:
+            do_paired_cfg = (
+                use_bridge
+                and vel_w > 0.0
+                and args.paired_cfg_prob > 0.0
+                and all(("prompt_embeds" in s and "neg_prompt_embeds" in s) for s in samples)
+                and sync_rng.random() < args.paired_cfg_prob
+            )
+
+            if do_paired_cfg:
+                # Memory-Neutral Split-Backward Paired CFG Guidance Distillation:
+                # Directly aligns `v_neg + w * (v_pos - v_neg)` on the EXACT SAME `(noisy, model_t)` realization
+                # while keeping only ONE autograd graph live at a time (0 extra GiB VRAM!).
+                from contextlib import nullcontext
+
+                pos_emb_b = torch.stack([s["prompt_embeds"] for s in samples]).to(device=device, dtype=dtype)
+                neg_emb_b = torch.stack([s["neg_prompt_embeds"] for s in samples]).to(device=device, dtype=dtype)
+                w_cfg = float(args.cfg_distill_scale)
+                lam_cfg = 0.55
+
                 with torch.no_grad():
                     ctx.force_teacher_only = True
                     ctx.capture_bridge_pairs = False
-                    teacher_pred = student(
+                    t_pos = student(
                         hidden_states=model_in,
                         timestep=model_t,
-                        encoder_hidden_states=emb_b,
+                        encoder_hidden_states=pos_emb_b,
+                        return_dict=False,
+                        **extra_kw,
+                    )[0].detach()
+                    t_neg = student(
+                        hidden_states=model_in,
+                        timestep=model_t,
+                        encoder_hidden_states=neg_emb_b,
                         return_dict=False,
                         **extra_kw,
                     )[0].detach()
                     ctx.force_teacher_only = False
 
-            # Side-effect bridge captures are disabled when gradient checkpointing is active
-            ctx.capture_bridge_pairs = bool(use_bridge and args.align_reg_weight > 0.0 and not use_grad_ckpt)
-            student_pred = ddp_model(
-                hidden_states=model_in,
-                timestep=model_t,
-                encoder_hidden_states=emb_b,
-                return_dict=False,
-                **extra_kw,
-            )[0]
+                ctx.capture_bridge_pairs = False
+                # Pass 1: Forward `s_pos` (with grad) + `s_neg_det` (no_grad) -> compute exact paired partial derivatives -> backward `s_pos` & free graph 1!
+                sync_ctx_1 = ddp_model.no_sync() if use_ddp else nullcontext()
+                with sync_ctx_1:
+                    s_pos_full = ddp_model(
+                        hidden_states=model_in,
+                        timestep=model_t,
+                        encoder_hidden_states=pos_emb_b,
+                        return_dict=False,
+                        **extra_kw,
+                    )[0]
+                    with torch.no_grad():
+                        s_neg_det = student(
+                            hidden_states=model_in,
+                            timestep=model_t,
+                            encoder_hidden_states=neg_emb_b,
+                            return_dict=False,
+                            **extra_kw,
+                        )[0].detach()
+                        ep = (s_pos_full.detach()[:, :, loss_t_start:].float() - t_pos[:, :, loss_t_start:].float())
+                        en = (s_neg_det[:, :, loss_t_start:].float() - t_neg[:, :, loss_t_start:].float())
+                        d_cfg = en + w_cfg * (ep - en)
+                        inv_n = 1.0 / max(1, ep.numel())
+                        # L = 0.45 * 0.5 * (MSE(ep) + MSE(en)) + 0.55 * MSE(d_cfg)
+                        w_ind = 1.0 - lam_cfg
+                        g_pos = (w_ind * ep + 2.0 * lam_cfg * w_cfg * d_cfg) * inv_n
+                        g_neg = (w_ind * en - 2.0 * lam_cfg * (w_cfg - 1.0) * d_cfg) * inv_n
+                        paired_loss_val = float(
+                            (0.5 * w_ind * (ep.pow(2).mean() + en.pow(2).mean()) + lam_cfg * d_cfg.pow(2).mean()).item()
+                        )
+                    (s_pos_full[:, :, loss_t_start:].float() * g_pos).sum().backward()
+                    del s_pos_full, s_neg_det, ep, en, d_cfg, g_pos
 
-            s_slice = student_pred[:, :, loss_t_start:].float()
-            gt_slice = target[:, :, loss_t_start:].float()
-            flow_gt_loss = F.mse_loss(s_slice, gt_slice)
-
-            if teacher_pred is not None:
-                t_slice = teacher_pred[:, :, loss_t_start:].float()
-                vel_distill_loss = F.mse_loss(s_slice, t_slice)
-                loss = vel_w * vel_distill_loss + (1.0 - vel_w) * flow_gt_loss
+                # Pass 2: Forward `s_neg` (with grad & DDP all_reduce) -> backward `s_neg` & free graph 2!
+                s_neg_full = ddp_model(
+                    hidden_states=model_in,
+                    timestep=model_t,
+                    encoder_hidden_states=neg_emb_b,
+                    return_dict=False,
+                    **extra_kw,
+                )[0]
+                (s_neg_full[:, :, loss_t_start:].float() * g_neg).sum().backward()
+                del s_neg_full, g_neg
+                step_loss_val = paired_loss_val
             else:
-                loss = flow_gt_loss
+                teacher_pred = None
+                if use_bridge and vel_w > 0.0:
+                    with torch.no_grad():
+                        ctx.force_teacher_only = True
+                        ctx.capture_bridge_pairs = False
+                        teacher_pred = student(
+                            hidden_states=model_in,
+                            timestep=model_t,
+                            encoder_hidden_states=emb_b,
+                            return_dict=False,
+                            **extra_kw,
+                        )[0].detach()
+                        ctx.force_teacher_only = False
 
-            if ctx.capture_bridge_pairs and ctx.bridge_captures:
-                align_reg = sum(
-                    compute_layer_alignment_loss(s_out, t_out, cosine_weight=args.cosine_weight)
-                    for s_out, t_out in ctx.bridge_captures.values()
-                ) / len(ctx.bridge_captures)
-                loss = loss + float(args.align_reg_weight) * align_reg
+                # Side-effect bridge captures are disabled when gradient checkpointing is active
+                ctx.capture_bridge_pairs = bool(use_bridge and args.align_reg_weight > 0.0 and not use_grad_ckpt)
+                student_pred = ddp_model(
+                    hidden_states=model_in,
+                    timestep=model_t,
+                    encoder_hidden_states=emb_b,
+                    return_dict=False,
+                    **extra_kw,
+                )[0]
 
-            loss.backward()
-            step_loss_val = float(loss.detach().item())
+                s_slice = student_pred[:, :, loss_t_start:].float()
+                gt_slice = target[:, :, loss_t_start:].float()
+                flow_gt_loss = F.mse_loss(s_slice, gt_slice)
+
+                if teacher_pred is not None:
+                    t_slice = teacher_pred[:, :, loss_t_start:].float()
+                    vel_distill_loss = F.mse_loss(s_slice, t_slice)
+                    loss = vel_w * vel_distill_loss + (1.0 - vel_w) * flow_gt_loss
+                else:
+                    loss = flow_gt_loss
+
+                if ctx.capture_bridge_pairs and ctx.bridge_captures:
+                    align_reg = sum(
+                        compute_layer_alignment_loss(s_out, t_out, cosine_weight=args.cosine_weight)
+                        for s_out, t_out in ctx.bridge_captures.values()
+                    ) / len(ctx.bridge_captures)
+                    loss = loss + float(args.align_reg_weight) * align_reg
+
+                loss.backward()
+                step_loss_val = float(loss.detach().item())
 
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         opt.step()
