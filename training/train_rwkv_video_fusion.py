@@ -520,7 +520,7 @@ def main() -> None:
         for p in g["params"]:
             idx_p = param_to_idx[id(p)]
             if param_owners[idx_p] == rank:
-                m_p = torch.nn.Parameter(p.detach().float())
+                m_p = torch.nn.Parameter(p.detach().to(device="cpu", dtype=torch.float32))
                 master_map[idx_p] = m_p
                 owned_masters.append(m_p)
         if owned_masters:
@@ -529,10 +529,11 @@ def main() -> None:
             )
             base_lrs.append(float(g["lr"]))
     if not master_param_groups:
-        dummy_p = torch.nn.Parameter(torch.zeros(1, device=device, dtype=torch.float32))
+        dummy_p = torch.nn.Parameter(torch.zeros(1, device="cpu", dtype=torch.float32))
         master_param_groups = [{"params": [dummy_p], "lr": float(args.lr), "weight_decay": 0.0}]
         base_lrs = [float(args.lr)]
-    opt = torch.optim.AdamW(master_param_groups, lr=args.lr, fused=(not is_rocm))
+    torch.set_num_threads(max(4, (os.cpu_count() or 16) // max(1, world_size * 2)))
+    opt = torch.optim.AdamW(master_param_groups, lr=args.lr, foreach=True)
 
     sigma_min, sigma_max = resolve_expert_timestep_bounds(
         target_expert=args.target_expert,
@@ -939,7 +940,7 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         for idx_p, p in enumerate(trainable_params):
             if param_owners[idx_p] == rank and p.grad is not None:
-                master_map[idx_p].grad = p.grad.float()
+                master_map[idx_p].grad = p.grad.to(device="cpu", dtype=torch.float32)
             p.grad = None
         opt.step()
         with torch.no_grad():
