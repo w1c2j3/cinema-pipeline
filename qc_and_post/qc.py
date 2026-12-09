@@ -466,7 +466,7 @@ def compare_video_backends_acceptance(
     )
     luminance_ok = lum_delta <= 0.032
     sharpness_ok = detail_ratio >= 0.78
-    structure_ok = mean_ssim >= 0.58 and tail_ssim >= 0.48 and psnr_db >= 16.0
+    structure_ok = mean_ssim >= 0.73 and tail_ssim >= 0.65 and psnr_db >= 20.8
 
     reject_reasons: List[str] = list(rwkv_qc.failure_reasons)
     if not flicker_ok:
