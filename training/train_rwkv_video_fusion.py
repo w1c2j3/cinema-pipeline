@@ -409,6 +409,14 @@ def main() -> None:
         moe_boundary=eff_boundary,
         expert_role=args.expert_role,
     )
+    # High-noise MoE expert (`sigma_min >= 0.50`, e.g. `t >= 900` on Wan2.2-I2V-A14B):
+    #   1) Never run `t = 0` clean prefix extraction on an expert whose AdaLN MLP was only pretrained for `t >= 900`.
+    #   2) Use pure low-variance Teacher Velocity target (`>= 0.96`) because raw `noise - x_0` has huge conditional
+    #      variance `Var[x_0 | x_t] ~ 1` as `sigma -> 1.0`.
+    is_high_noise_moe_expert = bool(has_dual_moe and sigma_min >= 0.50)
+    eff_state_pass_prob = 0.0 if is_high_noise_moe_expert else float(args.state_pass_prob)
+    if is_high_noise_moe_expert and vel_w > 0.0:
+        vel_w = max(vel_w, 0.96)
     num_replaced = max(1, active_replaced_count)
 
     # Rank-synchronized shape-bucketed batch scheduler so all DDP ranks process identical (T, H, W) shapes per step
@@ -494,9 +502,9 @@ def main() -> None:
         do_state_split = (
             rwkv_cfg.enable_temporal_state_passing
             and args.stage == "flow"
-            and args.state_pass_prob > 0.0
+            and eff_state_pass_prob > 0.0
             and (has_true_prefix or lat_b.shape[2] >= 4)
-            and split_draw < args.state_pass_prob
+            and split_draw < eff_state_pass_prob
         )
         if do_state_split:
             t_zero = torch.zeros((len(samples),), device=device, dtype=dtype)

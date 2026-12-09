@@ -263,10 +263,16 @@ class RWKVVideoBackend:
                 self._copy_bank_into(target_ctx.state_bank, prev_state)
 
     def _set_context_flags(self, read_state: bool, capture_state: bool) -> None:
-        for ctx in (self.context_1, self.context_2):
-            if ctx is not None:
-                ctx.read_state = read_state
-                ctx.capture_state = capture_state
+        has_dual_moe = getattr(self.pipe, "transformer_2", None) is not None
+        if self.context_1 is not None:
+            # On Dual-Expert MoE (Wan2.2-I2V-A14B), `transformer` (context_1) is strictly a high-noise expert
+            # (`t >= 900`) whose AdaLN time-embedder was never trained at `t = 0`; cross-segment `t = 0` clean
+            # temporal states belong exclusively to the low-noise expert `transformer_2` (context_2).
+            self.context_1.read_state = bool(read_state and not has_dual_moe)
+            self.context_1.capture_state = bool(capture_state and not has_dual_moe)
+        if self.context_2 is not None:
+            self.context_2.read_state = read_state
+            self.context_2.capture_state = capture_state
 
     def _extract_clean_state(self, clean_frames_uint8: Any, prompt: str) -> Tuple[bool, Optional[str]]:
         """Run ONE clean-latent forward pass at t=0 (1 NFE, zero CFG noise) to advance FP32 RWKV state."""
@@ -275,6 +281,9 @@ class RWKVVideoBackend:
 
         if self.pipe is None or (self.context_1 is None and self.context_2 is None):
             return False, "pipeline_not_loaded"
+        has_dual_moe = getattr(self.pipe, "transformer_2", None) is not None
+        if has_dual_moe and self.context_2 is None:
+            return False, "dual_moe_low_noise_expert_not_fused"
         if clean_frames_uint8.shape[0] < 1:
             return False, "empty_frames"
 
@@ -341,7 +350,7 @@ class RWKVVideoBackend:
 
                 self._set_context_flags(read_state=True, capture_state=True)
                 try:
-                    if self.context_1 is not None:
+                    if self.context_1 is not None and not has_dual_moe:
                         x_in_1, t_in_1, _ = prepare_wan_conditioning_step(
                             self.pipe.transformer,
                             noisy_latents=lat,
@@ -393,8 +402,9 @@ class RWKVVideoBackend:
 
         assert self.pipe is not None, "RWKVVideoBackend.load() must be called first."
 
+        has_dual_moe = getattr(self.pipe, "transformer_2", None) is not None
         want_state = self.rwkv_config.enable_temporal_state_passing and (
-            self.context_1 is not None or self.context_2 is not None
+            (self.context_2 is not None) if has_dual_moe else (self.context_1 is not None)
         )
         self._apply_prev_state(req.prev_state)
         self._set_context_flags(read_state=want_state, capture_state=False)
