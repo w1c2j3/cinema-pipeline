@@ -97,6 +97,7 @@ def main() -> None:
     parser.add_argument("--reuse-loras", action="store_true")
     parser.add_argument("--train-missing-loras", action="store_true")
     parser.add_argument("--only-shots", default="")
+    parser.add_argument("--skip-animatic", action="store_true")
     parser.add_argument("--skip-final", action="store_true")
     parser.add_argument("--skip-wan-lora", action="store_true")
     args = parser.parse_args()
@@ -298,31 +299,36 @@ def main() -> None:
 
         rwkv_ckpt_opt = str(Path(args.rwkv_checkpoint).expanduser()) if args.rwkv_checkpoint.strip() else None
 
-        anim_summary, anim_perf = render_storyboard_4gpu(
-            storyboard=storyboard,
-            socket_path=sock_path,
-            project_dir=proj_dir,
-            stage=RenderStage.ANIMATIC,
-            image_model_id=args.image_model,
-            video_model_id=args.video_model,
-            lora_paths=trained_lora_paths,
-            num_gpus=num_gpus,
-            only_shot_ids=only_shot_set,
-            init_from_config=args.init_from_config,
-            video_backend=args.video_backend,
-            rwkv_checkpoint=rwkv_ckpt_opt,
-            rwkv_kernel=args.rwkv_kernel,
-            compile_video=args.compile_video,
-            keep_image_model_resident=args.keep_resident,
-            gpu_ids=selected_gpu_ids,
-        )
-        anim_post = master_project_video(
-            storyboard=storyboard,
-            run_summary=anim_summary,
-            project_dir=proj_dir,
-            stage=RenderStage.ANIMATIC,
-            execute_ffmpeg=True,
-        )
+        if args.skip_animatic:
+            anim_summary = None
+            anim_perf = {"skipped": True}
+            anim_post = None
+        else:
+            anim_summary, anim_perf = render_storyboard_4gpu(
+                storyboard=storyboard,
+                socket_path=sock_path,
+                project_dir=proj_dir,
+                stage=RenderStage.ANIMATIC,
+                image_model_id=args.image_model,
+                video_model_id=args.video_model,
+                lora_paths=trained_lora_paths,
+                num_gpus=num_gpus,
+                only_shot_ids=only_shot_set,
+                init_from_config=args.init_from_config,
+                video_backend=args.video_backend,
+                rwkv_checkpoint=rwkv_ckpt_opt,
+                rwkv_kernel=args.rwkv_kernel,
+                compile_video=args.compile_video,
+                keep_image_model_resident=args.keep_resident,
+                gpu_ids=selected_gpu_ids,
+            )
+            anim_post = master_project_video(
+                storyboard=storyboard,
+                run_summary=anim_summary,
+                project_dir=proj_dir,
+                stage=RenderStage.ANIMATIC,
+                execute_ffmpeg=True,
+            )
 
         final_perf = {}
         final_post_dict = {}
@@ -418,14 +424,14 @@ def main() -> None:
         "dataset_generation": ds_perf,
         "lora_self_training": train_metrics,
         "animatic_stage": anim_perf,
-        "animatic_post": anim_post.model_dump(mode="json"),
+        "animatic_post": anim_post.model_dump(mode="json") if anim_post is not None else {},
         "final_stage": final_perf,
         "final_post": final_post_dict,
         "wan22_dataset_jsonl": str(wan_ds_jsonl) if wan_ds_jsonl else None,
         "wan22_lora_self_training": wan_train_metrics,
         "rwkv_datalake_manifest": str(rwkv_datalake_manifest) if rwkv_datalake_manifest else None,
-        "qc_passed": sum(1 for r in final_summary.results if r.qc_report.passed),
-        "qc_total": len(final_summary.results),
+        "qc_passed": sum(1 for r in final_summary.results if r.qc_report.passed) if final_summary is not None else 0,
+        "qc_total": len(final_summary.results) if final_summary is not None else 0,
     }
     report_path = proj_dir / "benchmark_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
