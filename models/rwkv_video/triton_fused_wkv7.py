@@ -131,10 +131,11 @@ def _ensure_triton_kernels():
     ):
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
+        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = pid_v * BV + tl.arange(0, BV)
+        offs_i = gv * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         if HAS_S0:
@@ -235,10 +236,11 @@ def _ensure_triton_kernels():
         """Fused Bidirectional Spatial WKV7: loads scalar mix_raw on GPU (zero .item() host sync)."""
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
+        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = pid_v * BV + tl.arange(0, BV)
+        offs_i = gv * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         kk_param = tl.load(KK_ptr + h * N + offs_j).to(tl.float32)
@@ -368,10 +370,11 @@ def _ensure_triton_kernels():
         """Fused Causal Temporal WKV7: loads scalar res_scale on GPU (zero .item() host sync)."""
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
+        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = pid_v * BV + tl.arange(0, BV)
+        offs_i = gv * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         if HAS_S0:
@@ -461,6 +464,7 @@ def _ensure_triton_kernels():
         T,
         H,
         NUM_CHUNKS,
+        VTILE_OFFSET,
         REVERSE: tl.constexpr,
         HAS_S0: tl.constexpr,
         HAS_CHK: tl.constexpr,
@@ -480,10 +484,11 @@ def _ensure_triton_kernels():
         """
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
+        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = pid_v * BV + tl.arange(0, BV)
+        offs_i = gv * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         if HAS_DSF:
@@ -590,7 +595,7 @@ def _ensure_triton_kernels():
 
         if HAS_RK:
             n_prog0 = tl.num_programs(0).to(tl.int64)
-            tl.store(DRK_ptr + (pid_v * (n_prog0 * N)) + pid_bh * N + offs_j, drk_acc)
+            tl.store(DRK_ptr + (gv * (n_prog0 * N)) + pid_bh * N + offs_j, drk_acc)
 
         if SAVE_DS0:
             ds0_base = DS0_ptr + b * stride_s0_b + h * stride_s0_h
@@ -956,7 +961,9 @@ def triton_fused_wkv7(
 
             dt = ctx.orig_dtype
             part_dt = torch.bfloat16 if dt == torch.bfloat16 else torch.float32
-            part_shape = (num_vtiles, bsz, seq_len, n_heads, head_dim)
+            total_elems = bsz * seq_len * n_heads * head_dim
+            vt_step = 1 if (num_vtiles > 1 and total_elems >= 32_000_000) else num_vtiles
+            part_shape = (vt_step, bsz, seq_len, n_heads, head_dim)
             dr_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
             dw_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
             dk_part = torch.empty(part_shape, device=r_c.device, dtype=part_dt)
@@ -976,74 +983,146 @@ def triton_fused_wkv7(
                 else torch.empty((1,), device=r_c.device, dtype=torch.float32)
             )
 
-            grid = (bsz * n_heads, num_vtiles)
-            bwd_k[grid](
-                r_c,
-                w_c,
-                k_c,
-                v_c,
-                a_c,
-                b_c,
-                rk_c,
-                s0_c,
-                schk,
-                dy_c,
-                dsf_c,
-                dr_part,
-                dw_part,
-                dk_part,
-                dv,
-                da_part,
-                db_part,
-                drk_part,
-                ds0,
-                r_c.stride(0),
-                r_c.stride(1),
-                r_c.stride(2),
-                dr_part.stride(0),
-                rk_c.stride(0) if ctx.has_rk else 0,
-                s0_c.stride(0) if ctx.has_s0 else (ds0.stride(0) if save_ds0 else (dsf_c.stride(0) if has_dsf else 0)),
-                s0_c.stride(1) if ctx.has_s0 else (ds0.stride(1) if save_ds0 else (dsf_c.stride(1) if has_dsf else 0)),
-                schk.stride(0) if ctx.has_chk else 0,
-                schk.stride(1) if ctx.has_chk else 0,
-                schk.stride(2) if ctx.has_chk else 0,
-                seq_len,
-                n_heads,
-                ctx.num_chunks,
-                REVERSE=reverse,
-                HAS_S0=ctx.has_s0,
-                HAS_CHK=ctx.has_chk,
-                HAS_DSF=has_dsf,
-                SAVE_DS0=save_ds0,
-                HAS_RK=ctx.has_rk,
-                CHUNK_SIZE=eff_chunk_size,
-                N=head_dim,
-                BV=bv_bwd,
-                num_warps=1,
-            )
-
-            if num_vtiles == 1:
-                dr = dr_part[0].to(dtype=dt)
-                del dr_part
-                dw = dw_part[0].to(dtype=dt)
-                del dw_part
-                dk = dk_part[0].to(dtype=dt)
-                del dk_part
-                da = da_part[0].to(dtype=dt)
-                del da_part
-                db = db_part[0].to(dtype=dt)
-                del db_part
+            if vt_step == num_vtiles:
+                grid = (bsz * n_heads, num_vtiles)
+                bwd_k[grid](
+                    r_c,
+                    w_c,
+                    k_c,
+                    v_c,
+                    a_c,
+                    b_c,
+                    rk_c,
+                    s0_c,
+                    schk,
+                    dy_c,
+                    dsf_c,
+                    dr_part,
+                    dw_part,
+                    dk_part,
+                    dv,
+                    da_part,
+                    db_part,
+                    drk_part,
+                    ds0,
+                    r_c.stride(0),
+                    r_c.stride(1),
+                    r_c.stride(2),
+                    dr_part.stride(0),
+                    rk_c.stride(0) if ctx.has_rk else 0,
+                    s0_c.stride(0) if ctx.has_s0 else (ds0.stride(0) if save_ds0 else (dsf_c.stride(0) if has_dsf else 0)),
+                    s0_c.stride(1) if ctx.has_s0 else (ds0.stride(1) if save_ds0 else (dsf_c.stride(1) if has_dsf else 0)),
+                    schk.stride(0) if ctx.has_chk else 0,
+                    schk.stride(1) if ctx.has_chk else 0,
+                    schk.stride(2) if ctx.has_chk else 0,
+                    seq_len,
+                    n_heads,
+                    ctx.num_chunks,
+                    0,
+                    REVERSE=reverse,
+                    HAS_S0=ctx.has_s0,
+                    HAS_CHK=ctx.has_chk,
+                    HAS_DSF=has_dsf,
+                    SAVE_DS0=save_ds0,
+                    HAS_RK=ctx.has_rk,
+                    CHUNK_SIZE=eff_chunk_size,
+                    N=head_dim,
+                    BV=bv_bwd,
+                    num_warps=1,
+                )
+                if num_vtiles == 1:
+                    dr = dr_part[0].to(dtype=dt)
+                    del dr_part
+                    dw = dw_part[0].to(dtype=dt)
+                    del dw_part
+                    dk = dk_part[0].to(dtype=dt)
+                    del dk_part
+                    da = da_part[0].to(dtype=dt)
+                    del da_part
+                    db = db_part[0].to(dtype=dt)
+                    del db_part
+                else:
+                    dr = torch.sum(dr_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                    del dr_part
+                    dw = torch.sum(dw_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                    del dw_part
+                    dk = torch.sum(dk_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                    del dk_part
+                    da = torch.sum(da_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                    del da_part
+                    db = torch.sum(db_part, dim=0, dtype=torch.float32).to(dtype=dt)
+                    del db_part
             else:
-                dr = torch.sum(dr_part, dim=0, dtype=torch.float32).to(dtype=dt)
-                del dr_part
-                dw = torch.sum(dw_part, dim=0, dtype=torch.float32).to(dtype=dt)
-                del dw_part
-                dk = torch.sum(dk_part, dim=0, dtype=torch.float32).to(dtype=dt)
-                del dk_part
-                da = torch.sum(da_part, dim=0, dtype=torch.float32).to(dtype=dt)
-                del da_part
-                db = torch.sum(db_part, dim=0, dtype=torch.float32).to(dtype=dt)
-                del db_part
+                out_shape = (bsz, seq_len, n_heads, head_dim)
+                dr_acc = torch.zeros(out_shape, device=r_c.device, dtype=torch.float32)
+                dw_acc = torch.zeros(out_shape, device=r_c.device, dtype=torch.float32)
+                dk_acc = torch.zeros(out_shape, device=r_c.device, dtype=torch.float32)
+                da_acc = torch.zeros(out_shape, device=r_c.device, dtype=torch.float32)
+                db_acc = torch.zeros(out_shape, device=r_c.device, dtype=torch.float32)
+                for vt_off in range(0, num_vtiles, vt_step):
+                    cur_vt = min(vt_step, num_vtiles - vt_off)
+                    grid = (bsz * n_heads, cur_vt)
+                    bwd_k[grid](
+                        r_c,
+                        w_c,
+                        k_c,
+                        v_c,
+                        a_c,
+                        b_c,
+                        rk_c,
+                        s0_c,
+                        schk,
+                        dy_c,
+                        dsf_c,
+                        dr_part,
+                        dw_part,
+                        dk_part,
+                        dv,
+                        da_part,
+                        db_part,
+                        drk_part,
+                        ds0,
+                        r_c.stride(0),
+                        r_c.stride(1),
+                        r_c.stride(2),
+                        dr_part.stride(0),
+                        rk_c.stride(0) if ctx.has_rk else 0,
+                        s0_c.stride(0) if ctx.has_s0 else (ds0.stride(0) if save_ds0 else (dsf_c.stride(0) if has_dsf else 0)),
+                        s0_c.stride(1) if ctx.has_s0 else (ds0.stride(1) if save_ds0 else (dsf_c.stride(1) if has_dsf else 0)),
+                        schk.stride(0) if ctx.has_chk else 0,
+                        schk.stride(1) if ctx.has_chk else 0,
+                        schk.stride(2) if ctx.has_chk else 0,
+                        seq_len,
+                        n_heads,
+                        ctx.num_chunks,
+                        vt_off,
+                        REVERSE=reverse,
+                        HAS_S0=ctx.has_s0,
+                        HAS_CHK=ctx.has_chk,
+                        HAS_DSF=has_dsf,
+                        SAVE_DS0=save_ds0,
+                        HAS_RK=ctx.has_rk,
+                        CHUNK_SIZE=eff_chunk_size,
+                        N=head_dim,
+                        BV=bv_bwd,
+                        num_warps=1,
+                    )
+                    dr_acc.add_(dr_part[0])
+                    dw_acc.add_(dw_part[0])
+                    dk_acc.add_(dk_part[0])
+                    da_acc.add_(da_part[0])
+                    db_acc.add_(db_part[0])
+                del dr_part, dw_part, dk_part, da_part, db_part
+                dr = dr_acc.to(dtype=dt)
+                del dr_acc
+                dw = dw_acc.to(dtype=dt)
+                del dw_acc
+                dk = dk_acc.to(dtype=dt)
+                del dk_acc
+                da = da_acc.to(dtype=dt)
+                del da_acc
+                db = db_acc.to(dtype=dt)
+                del db_acc
 
             drk = (
                 drk_part.sum(dim=0).view(bsz, n_heads, head_dim).sum(dim=0).to(dtype=dt)
