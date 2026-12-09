@@ -327,6 +327,18 @@ def main() -> None:
                     p.requires_grad_(False)
         active_replaced_count = len(replaced_set - preloaded_layers)
     else:
+        if args.stage == "flow" and pinned_layers and (pinned_layers < replaced_set):
+            # Preserve dense QKVG/O matrices on already-Stage-2-converged layers while co-adapting all 40 layers'
+            # decay/ICLR/v_first/token-shift/RMSNorm/GroupNorm/gate parameters (saves 36 GiB AdamW VRAM on 14B 40L!).
+            blocks_list = getattr(student, "blocks", [])
+            for l_idx in pinned_layers:
+                if 0 <= l_idx < len(blocks_list):
+                    rmod = getattr(blocks_list[l_idx].attn1, "rwkv", blocks_list[l_idx].attn1)
+                    for sub_name in ("rkvg_proj", "o_proj"):
+                        sub_m = getattr(rmod, sub_name, None)
+                        if sub_m is not None:
+                            for p in sub_m.parameters():
+                                p.requires_grad_(False)
         active_replaced_count = max(1, len(fusion_summary.replaced_layers))
 
     # Enable transformer gradient checkpointing ONLY in Stage 2 (Stage 1 uses even leaner immediate layer-wise backward!)
