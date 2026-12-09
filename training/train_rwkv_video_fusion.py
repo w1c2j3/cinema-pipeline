@@ -768,6 +768,20 @@ def main() -> None:
             p.grad = None
         opt.zero_grad(set_to_none=True)
 
+        def _sync_and_offload_gpu_grads() -> None:
+            if world_size > 1 and dist.is_initialized() and not use_ddp:
+                for p in trainable_params:
+                    if p.grad is not None:
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+            for idx_p, p in enumerate(trainable_params):
+                if param_owners[idx_p] == rank and p.grad is not None:
+                    g_cpu = p.grad.to(device="cpu", dtype=torch.float32)
+                    if master_map[idx_p].grad is None:
+                        master_map[idx_p].grad = g_cpu
+                    else:
+                        master_map[idx_p].grad.add_(g_cpu)
+                p.grad = None
+
         if args.stage == "align":
             # Immediate Layer-wise Backward: frees each layer's 4-8GB WKV7 `schk` before the next block runs!
             def _imm_bwd(_layer_idx: int, s_out: Any, t_out: Any) -> float:
@@ -788,10 +802,7 @@ def main() -> None:
             ctx.immediate_layer_backward_fn = None
             if not ctx.immediate_layer_losses:
                 raise RuntimeError("No bridge layers executed during Stage 1 alignment.")
-            if world_size > 1 and dist.is_initialized():
-                for p in trainable_params:
-                    if p.grad is not None:
-                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+            _sync_and_offload_gpu_grads()
             step_loss_val = sum(ctx.immediate_layer_losses) / len(ctx.immediate_layer_losses)
         else:
             anneal_steps = max(1, int(round(float(args.alpha_anneal_ratio) * max(1, args.steps - 1))))
@@ -874,8 +885,11 @@ def main() -> None:
                         )
                     (s_pos_full[:, :, loss_t_start:].float() * g_pos).sum().backward()
                     del s_pos_full, s_neg_det, ep, en, d_cfg, g_pos
+                # Offload Pass-1 GPU grads (-10.0 GiB) to CPU FP32 master grads BEFORE Pass-2 forward/backward!
+                _sync_and_offload_gpu_grads()
+                torch.cuda.empty_cache()
 
-                # Pass 2: Forward `s_neg` (with grad & DDP all_reduce) -> backward `s_neg` & free graph 2!
+                # Pass 2: Forward `s_neg` (with grad) -> backward `s_neg` -> offload & accumulate into CPU FP32 master!
                 s_neg_full = ddp_model(
                     hidden_states=model_in,
                     timestep=model_t,
@@ -885,6 +899,7 @@ def main() -> None:
                 )[0]
                 (s_neg_full[:, :, loss_t_start:].float() * g_neg).sum().backward()
                 del s_neg_full, g_neg
+                _sync_and_offload_gpu_grads()
                 step_loss_val = paired_loss_val
             else:
                 teacher_pred = None
@@ -931,17 +946,22 @@ def main() -> None:
 
                 loss.backward()
                 step_loss_val = float(loss.detach().item())
+                _sync_and_offload_gpu_grads()
 
-            if world_size > 1 and dist.is_initialized() and not use_ddp:
-                for p in trainable_params:
-                    if p.grad is not None:
-                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+        local_sq_norm = 0.0
+        cpu_grads = [m_p.grad for m_p in master_map.values() if m_p.grad is not None]
+        for cg in cpu_grads:
+            local_sq_norm += float(cg.double().pow(2).sum().item())
+        if world_size > 1 and dist.is_initialized():
+            sq_t = torch.tensor([local_sq_norm], device=device, dtype=torch.float64)
+            dist.all_reduce(sq_t, op=dist.ReduceOp.SUM)
+            global_sq_norm = float(sq_t.item())
+        else:
+            global_sq_norm = local_sq_norm
+        total_norm = math.sqrt(max(0.0, global_sq_norm))
+        if total_norm > 1.0 and cpu_grads:
+            torch._foreach_mul_(cpu_grads, 1.0 / (total_norm + 1e-6))
 
-        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-        for idx_p, p in enumerate(trainable_params):
-            if param_owners[idx_p] == rank and p.grad is not None:
-                master_map[idx_p].grad = p.grad.to(device="cpu", dtype=torch.float32)
-            p.grad = None
         opt.step()
         with torch.no_grad():
             for idx_p, m_p in master_map.items():
