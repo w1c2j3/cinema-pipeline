@@ -602,9 +602,13 @@ def main() -> None:
     ddp_model.train()
 
     for step in range(args.steps):
-        # Smooth Cosine Annealing LR decay down to 8% of initial LR to prevent end-of-training patch jitter
-        cos_prog = step / max(1, args.steps - 1)
-        lr_mult = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * cos_prog))
+        # Linear LR warmup (stabilizes AdamW exp_avg_sq in True-FP32 before peak LR) + Cosine Annealing down to 8%
+        warmup_steps = min(8, max(2, args.steps // 6)) if args.steps >= 6 else 1
+        if step < warmup_steps:
+            lr_mult = (step + 1) / float(warmup_steps + 1)
+        else:
+            cos_prog = (step - warmup_steps) / float(max(1, args.steps - 1 - warmup_steps))
+            lr_mult = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * cos_prog))
         for gi, pg in enumerate(opt.param_groups):
             pg["lr"] = base_lrs[min(gi, len(base_lrs) - 1)] * lr_mult
         inner_opt = getattr(opt, "optim", None)
