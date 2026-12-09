@@ -167,7 +167,12 @@ def main() -> None:
         default=5.0,
         help="LR multiplier on zero-init RWKV-7 decay/ICLR/token-shift/gate control params vs warm-started QKVO",
     )
-    parser.add_argument("--resume-rwkv-checkpoint", default="", help="Optional Stage 1 checkpoint dir to resume")
+    parser.add_argument("--resume-rwkv-checkpoint", default="", help="Optional Stage 1/Hybrid checkpoint dir to resume")
+    parser.add_argument(
+        "--pinned-alpha-checkpoint",
+        default="",
+        help="Optional converged Hybrid Stage-2 checkpoint whose pre-trained layers stay pinned at alpha>=0.85 while new layers anneal",
+    )
     parser.add_argument("--alpha-start", type=float, default=0.25, help="Initial bridge alpha in Stage 2 annealing")
     parser.add_argument("--alpha-end", type=float, default=1.0, help="Final bridge alpha in Stage 2 annealing")
     parser.add_argument(
@@ -212,6 +217,7 @@ def main() -> None:
     from models.rwkv_video.wan_surgery import (
         fuse_rwkv7_into_wan_transformer,
         get_rwkv_context,
+        inspect_checkpoint_layer_indices,
         inspect_fusion_summary,
         load_fused_rwkv_weights,
         prepare_wan_conditioning_step,
@@ -294,13 +300,34 @@ def main() -> None:
     ctx = get_rwkv_context(student)
     assert ctx is not None
 
+    preloaded_layers: set[int] = set()
     if args.resume_rwkv_checkpoint.strip():
+        res_ckpt = Path(args.resume_rwkv_checkpoint).expanduser()
+        preloaded_layers = set(inspect_checkpoint_layer_indices(res_ckpt, target_expert=args.target_expert))
         load_fused_rwkv_weights(
             student,
-            Path(args.resume_rwkv_checkpoint).expanduser(),
+            res_ckpt,
             strict=False,
             target_expert=args.target_expert,
         )
+
+    pinned_layers: set[int] = set()
+    if args.pinned_alpha_checkpoint.strip():
+        pin_ckpt = Path(args.pinned_alpha_checkpoint).expanduser()
+        pinned_layers = set(inspect_checkpoint_layer_indices(pin_ckpt, target_expert=args.target_expert))
+
+    replaced_set = set(fusion_summary.replaced_layers)
+    # In Stage 1 progressive expansion (e.g. 30-layer Hybrid -> 40-layer Pure RWKV-7), freeze already-converged
+    # layers so Stage 1 aligns ONLY the newly replaced anchor layers (4x faster & zero regression!).
+    if args.stage == "align" and preloaded_layers and (preloaded_layers < replaced_set):
+        blocks_list = getattr(student, "blocks", [])
+        for l_idx in preloaded_layers:
+            if 0 <= l_idx < len(blocks_list):
+                for p in blocks_list[l_idx].attn1.parameters():
+                    p.requires_grad_(False)
+        active_replaced_count = len(replaced_set - preloaded_layers)
+    else:
+        active_replaced_count = max(1, len(fusion_summary.replaced_layers))
 
     # Enable transformer gradient checkpointing ONLY in Stage 2 (Stage 1 uses even leaner immediate layer-wise backward!)
     use_grad_ckpt = bool(args.grad_checkpoint and args.stage == "flow")
@@ -313,23 +340,52 @@ def main() -> None:
     proj_params: List[Any] = []
     ctrl_decay_params: List[Any] = []
     ctrl_nodecay_params: List[Any] = []
+    pin_proj_params: List[Any] = []
+    pin_ctrl_decay_params: List[Any] = []
+    pin_ctrl_nodecay_params: List[Any] = []
     for pname, p in student.named_parameters():
         if not p.requires_grad:
             continue
-        if any(tag in pname for tag in ("rkvg_proj", "o_proj", "norm_r", "norm_k")):
-            proj_params.append(p)
-        elif p.ndim <= 1 or "token_shift_3d" in pname or "ln_x" in pname:
-            ctrl_nodecay_params.append(p)
+        in_pinned = False
+        if args.stage == "flow" and pinned_layers and pname.startswith("blocks."):
+            parts = pname.split(".", 2)
+            if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) in pinned_layers:
+                in_pinned = True
+        is_proj = any(tag in pname for tag in ("rkvg_proj", "o_proj", "norm_r", "norm_k"))
+        is_nodecay = p.ndim <= 1 or "token_shift_3d" in pname or "ln_x" in pname
+        if in_pinned:
+            if is_proj:
+                pin_proj_params.append(p)
+            elif is_nodecay:
+                pin_ctrl_nodecay_params.append(p)
+            else:
+                pin_ctrl_decay_params.append(p)
         else:
-            ctrl_decay_params.append(p)
-    trainable_params = proj_params + ctrl_decay_params + ctrl_nodecay_params
+            if is_proj:
+                proj_params.append(p)
+            elif is_nodecay:
+                ctrl_nodecay_params.append(p)
+            else:
+                ctrl_decay_params.append(p)
+    trainable_params = (
+        proj_params
+        + ctrl_decay_params
+        + ctrl_nodecay_params
+        + pin_proj_params
+        + pin_ctrl_decay_params
+        + pin_ctrl_nodecay_params
+    )
     ctrl_lr = float(args.lr) * max(1.0, float(args.ctrl_lr_mult))
+    pin_mult = 0.35
     param_groups = [
         g
         for g in (
             {"params": proj_params, "lr": args.lr, "base_lr": args.lr, "weight_decay": 1e-2},
             {"params": ctrl_decay_params, "lr": ctrl_lr, "base_lr": ctrl_lr, "weight_decay": 1e-2},
             {"params": ctrl_nodecay_params, "lr": ctrl_lr, "base_lr": ctrl_lr, "weight_decay": 0.0},
+            {"params": pin_proj_params, "lr": args.lr * pin_mult, "base_lr": args.lr * pin_mult, "weight_decay": 1e-2},
+            {"params": pin_ctrl_decay_params, "lr": ctrl_lr * pin_mult, "base_lr": ctrl_lr * pin_mult, "weight_decay": 1e-2},
+            {"params": pin_ctrl_nodecay_params, "lr": ctrl_lr * pin_mult, "base_lr": ctrl_lr * pin_mult, "weight_decay": 0.0},
         )
         if g["params"]
     ]
@@ -341,12 +397,31 @@ def main() -> None:
         moe_boundary=eff_boundary,
         expert_role=args.expert_role,
     )
-    num_replaced = max(1, len(fusion_summary.replaced_layers))
+    num_replaced = max(1, active_replaced_count)
 
-    rng = random.Random(2026 + rank * 97)
-    epoch_indices = list(range(len(dataset)))
-    rng.shuffle(epoch_indices)
-    cursor = rank * args.batch_size
+    # Rank-synchronized shape-bucketed batch scheduler so all DDP ranks process identical (T, H, W) shapes per step
+    sync_rng = random.Random(2026)
+    rank_rng = random.Random(2026 + rank * 97)
+    shape_buckets: Dict[Any, List[int]] = {}
+    for idx_r, r_meta in enumerate(shard_rows):
+        s_key = (int(r_meta.get("num_frames", 0)), int(r_meta.get("height", 0)), int(r_meta.get("width", 0)))
+        shape_buckets.setdefault(s_key, []).append(idx_r)
+
+    def _build_synced_step_batches() -> List[List[int]]:
+        global_bsz = args.batch_size * world_size
+        step_batches: List[List[int]] = []
+        for idxs in shape_buckets.values():
+            pool = list(idxs)
+            sync_rng.shuffle(pool)
+            while len(pool) % global_bsz != 0:
+                pool.append(pool[len(pool) % len(idxs)])
+            for off in range(0, len(pool), global_bsz):
+                step_batches.append(pool[off : off + global_bsz])
+        sync_rng.shuffle(step_batches)
+        return step_batches
+
+    synced_batches = _build_synced_step_batches()
+    batch_cursor = 0
 
     torch.cuda.reset_peak_memory_stats(device)
     t0 = time.perf_counter()
@@ -365,15 +440,12 @@ def main() -> None:
         ctx.force_teacher_only = False
         ctx.immediate_layer_backward_fn = None
 
-        idx_list: List[int] = []
-        for b in range(args.batch_size):
-            pos = cursor + b
-            if pos >= len(epoch_indices):
-                rng.shuffle(epoch_indices)
-                cursor = rank * args.batch_size
-                pos = (cursor + b) % len(epoch_indices)
-            idx_list.append(epoch_indices[pos])
-        cursor += args.batch_size * world_size
+        if batch_cursor >= len(synced_batches):
+            synced_batches = _build_synced_step_batches()
+            batch_cursor = 0
+        global_step_idxs = synced_batches[batch_cursor]
+        batch_cursor += 1
+        idx_list = global_step_idxs[rank * args.batch_size : (rank + 1) * args.batch_size]
 
         raw_samples = [dataset[i] for i in idx_list]
         ref_shape = raw_samples[0]["latent"].shape
@@ -392,7 +464,7 @@ def main() -> None:
         use_neg_cfg = (
             args.cfg_neg_prob > 0.0
             and all("neg_prompt_embeds" in s for s in samples)
-            and rng.random() < args.cfg_neg_prob
+            and rank_rng.random() < args.cfg_neg_prob
         )
         emb_key = "neg_prompt_embeds" if use_neg_cfg else "prompt_embeds"
         emb_b = torch.stack([s[emb_key] for s in samples]).to(device=device, dtype=dtype)
@@ -406,12 +478,13 @@ def main() -> None:
             ("prefix_latent" in s and "prefix_cond_latent" in s and "prefix_first_frame_latent" in s)
             for s in samples
         )
+        split_draw = sync_rng.random()
         do_state_split = (
             rwkv_cfg.enable_temporal_state_passing
             and args.stage == "flow"
             and args.state_pass_prob > 0.0
             and (has_true_prefix or lat_b.shape[2] >= 4)
-            and rng.random() < args.state_pass_prob
+            and split_draw < args.state_pass_prob
         )
         if do_state_split:
             t_zero = torch.zeros((len(samples),), device=device, dtype=dtype)
@@ -532,7 +605,12 @@ def main() -> None:
             anneal_steps = max(1, int(round(float(args.alpha_anneal_ratio) * max(1, args.steps - 1))))
             progress = min(1.0, step / float(anneal_steps))
             cur_alpha = args.alpha_start + (args.alpha_end - args.alpha_start) * progress
-            set_bridge_alpha(student, max(1e-2, cur_alpha))
+            set_bridge_alpha(
+                student,
+                max(1e-2, cur_alpha),
+                pinned_min_alpha_layers=pinned_layers if pinned_layers else None,
+                pinned_min_alpha=0.85,
+            )
 
             teacher_pred = None
             if use_bridge and vel_w > 0.0:

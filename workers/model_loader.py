@@ -263,7 +263,13 @@ def load_wan22_single_expert(
     return trans, meta
 
 
-def load_wan22_i2v_pipeline(model_id: str, device, dtype, init_from_config: bool = False):
+def load_wan22_i2v_pipeline(
+    model_id: str,
+    device,
+    dtype,
+    init_from_config: bool = False,
+    move_to_device: bool = True,
+):
     """Load full WanImageToVideoPipeline for inference (supports TI2V-5B & Dual-Expert MoE I2V-A14B)."""
     import torch
     from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
@@ -283,8 +289,9 @@ def load_wan22_i2v_pipeline(model_id: str, device, dtype, init_from_config: bool
             torch_dtype=dtype,
             local_files_only=is_local,
         )
-        return pipe.to(device)
+        return pipe.to(device) if move_to_device else pipe
 
+    target_dev = device if move_to_device else torch.device("cpu")
     model_dir = Path(model_id)
     meta = inspect_wan22_pipeline_metadata(model_id)
     prev_dtype = torch.get_default_dtype()
@@ -294,21 +301,21 @@ def load_wan22_i2v_pipeline(model_id: str, device, dtype, init_from_config: bool
         sched = UniPCMultistepScheduler.from_config(
             UniPCMultistepScheduler.load_config(str(model_dir / "scheduler"))
         )
-        with torch.device(device):
+        with torch.device(target_dev):
             t_enc = UMT5EncoderModel(UMT5Config.from_pretrained(str(model_dir / "text_encoder"))).to(
-                device=device, dtype=dtype
+                device=target_dev, dtype=dtype
             )
             vae = AutoencoderKLWan.from_config(AutoencoderKLWan.load_config(str(model_dir / "vae"))).to(
-                device=device, dtype=torch.float32
+                device=target_dev, dtype=torch.float32
             )
             trans = WanTransformer3DModel.from_config(
                 WanTransformer3DModel.load_config(str(model_dir / "transformer"))
-            ).to(device=device, dtype=dtype)
+            ).to(device=target_dev, dtype=dtype)
             trans_2 = None
             if (model_dir / "transformer_2").exists():
                 trans_2 = WanTransformer3DModel.from_config(
                     WanTransformer3DModel.load_config(str(model_dir / "transformer_2"))
-                ).to(device=device, dtype=dtype)
+                ).to(device=target_dev, dtype=dtype)
     finally:
         torch.set_default_dtype(prev_dtype)
 

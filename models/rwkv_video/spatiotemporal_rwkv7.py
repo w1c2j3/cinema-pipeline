@@ -25,6 +25,13 @@ from models.rwkv_video.triton_fused_wkv7 import (
     triton_fused_bidir_param_wkv7,
     triton_fused_causal_param_wkv7,
 )
+from models.rwkv_video.triton_sm120_fusion import (
+    triton_apply_wan_rope_pair,
+    triton_chunk16_bidir_2d_wkv7,
+    triton_chunk16_causal_wkv7,
+    triton_fused_3d_token_shift,
+    triton_fused_groupnorm_gate_scale,
+)
 from models.rwkv_video.wkv7_ops import wkv7_forward
 
 
@@ -441,6 +448,51 @@ def build_spatiotemporal_rwkv7_block(
             elif self._shift_known_zero and not ctx.capture_state:
                 return x
 
+            use_fast_shift = (
+                not self.training
+                and not torch.is_grad_enabled()
+                and x.is_cuda
+                and self.config.kernel_backend in (KernelBackend.AUTO, KernelBackend.TRITON)
+                and is_triton_available()
+            )
+            if use_fast_shift:
+                prev_shift = None
+                if self.config.enable_temporal_state_passing and ctx.read_state:
+                    raw_prev_shift = ctx.state_bank.get_shift(
+                        self.layer_idx,
+                        target_device=x.device,
+                        target_dtype=x.dtype,
+                    )
+                    if raw_prev_shift is not None and raw_prev_shift.shape[2:] == (1, h_len, w_len):
+                        if raw_prev_shift.shape[0] == bsz:
+                            prev_shift = raw_prev_shift
+                        elif raw_prev_shift.shape[0] == 1 and bsz > 1:
+                            prev_shift = raw_prev_shift.expand(bsz, -1, -1, -1, -1)
+
+                if self.config.enable_temporal_state_passing and ctx.capture_state:
+                    last_f = (
+                        x.view(bsz, t_len, h_len, w_len, self.hidden_size)[:, -1:, :, :, :]
+                        .permute(0, 4, 1, 2, 3)
+                        .contiguous()
+                    )
+                    ctx.state_bank.set_shift(
+                        self.layer_idx,
+                        last_f.detach(),
+                        offload_cpu=self.config.offload_state_to_cpu,
+                    )
+
+                if self._shift_known_zero:
+                    return x
+                return triton_fused_3d_token_shift(
+                    x=x,
+                    weight_5d=self.token_shift_3d.weight,
+                    bsz=bsz,
+                    t_len=t_len,
+                    h_len=h_len,
+                    w_len=w_len,
+                    prev_shift_5d=prev_shift,
+                )
+
             x_5d = x.view(bsz, t_len, h_len, w_len, self.hidden_size).permute(0, 4, 1, 2, 3).contiguous()
 
             prev_shift = None
@@ -630,12 +682,32 @@ def build_spatiotemporal_rwkv7_block(
                     v_gate = torch.sigmoid(self.v0 + self.v_lora_up(torch.tanh(self.v_lora_down(x_in))))
                     v = torch.lerp(v, ctx.v_first, v_gate)
 
+            # `not self.training` guarantees torch.utils.checkpoint's no_grad forward & enable_grad recompute
+            # execute the exact same autograd path!
+            use_param_triton = (
+                not self.training
+                and not torch.is_grad_enabled()
+                and hidden_states.is_cuda
+                and self.config.kernel_backend in (KernelBackend.AUTO, KernelBackend.TRITON)
+                and is_triton_available()
+                and self.head_dim in (16, 32, 64, 128)
+                and self.config.temporal_mode != TemporalMode.BIDIRECTIONAL
+            )
+
             # 4) Spatial (r, k) gets 3D Axial RoPE; Temporal (r, k) stays RoPE-free by default
             r_h_unrot = r_norm.view(bsz, seq_len, self.num_heads, self.head_dim)
             k_h_unrot = k_norm.view(bsz, seq_len, self.num_heads, self.head_dim)
             if self.config.preserve_3d_rope and rotary_emb is not None:
-                r_sp_h = _apply_wan_rotary_emb(r_h_unrot, rotary_emb)
-                k_sp_h = _apply_wan_rotary_emb(k_h_unrot, rotary_emb)
+                rope_pair = (
+                    triton_apply_wan_rope_pair(r_h_unrot, k_h_unrot, rotary_emb)
+                    if use_param_triton
+                    else None
+                )
+                if rope_pair is not None:
+                    r_sp_h, k_sp_h = rope_pair
+                else:
+                    r_sp_h = _apply_wan_rotary_emb(r_h_unrot, rotary_emb)
+                    k_sp_h = _apply_wan_rotary_emb(k_h_unrot, rotary_emb)
             else:
                 r_sp_h = r_h_unrot
                 k_sp_h = k_h_unrot
@@ -647,59 +719,44 @@ def build_spatiotemporal_rwkv7_block(
             w_sp_raw = self.w0_sp + self.w_sp_up(w_mid)
             w_tmp_raw = self.w0_tmp + self.w_tmp_up(w_mid)
             iclr = torch.sigmoid(self.a0 + self.a_lora_up(self.a_lora_down(x_in)))
-            v_h = v.contiguous().view(bsz, seq_len, self.num_heads, self.head_dim)
+            v_h = (
+                v.unflatten(-1, (self.num_heads, self.head_dim))
+                if use_param_triton
+                else v.contiguous().view(bsz, seq_len, self.num_heads, self.head_dim)
+            )
             iclr_h = iclr.view(bsz, seq_len, self.num_heads, self.head_dim)
 
-            # `not self.training` guarantees torch.utils.checkpoint's no_grad forward & enable_grad recompute
-            # execute the exact same autograd path!
-            use_param_triton = (
-                not self.training
-                and not torch.is_grad_enabled()
-                and r_sp_h.is_cuda
-                and self.config.kernel_backend in (KernelBackend.AUTO, KernelBackend.TRITON)
-                and is_triton_available()
-                and self.head_dim in (16, 32, 64, 128)
-                and self.config.temporal_mode != TemporalMode.BIDIRECTIONAL
-            )
-
             if use_param_triton:
-                r_6d = r_sp_h.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
-                k_6d = k_sp_h.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
-                v_6d = v_h.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
-                i_6d = iclr_h.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
-                wsp_6d = w_sp_raw.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
-
-                if self.scan_axis == "col":
-                    r_ax = r_6d.permute(0, 1, 3, 2, 4, 5).reshape(bsz * t_len * w_len, h_len, self.num_heads, self.head_dim)
-                    k_ax = k_6d.permute(0, 1, 3, 2, 4, 5).reshape(bsz * t_len * w_len, h_len, self.num_heads, self.head_dim)
-                    v_ax = v_6d.permute(0, 1, 3, 2, 4, 5).reshape(bsz * t_len * w_len, h_len, self.num_heads, self.head_dim)
-                    i_ax = i_6d.permute(0, 1, 3, 2, 4, 5).reshape(bsz * t_len * w_len, h_len, self.num_heads, self.head_dim)
-                    w_ax = wsp_6d.permute(0, 1, 3, 2, 4, 5).reshape(bsz * t_len * w_len, h_len, self.num_heads, self.head_dim)
+                bt_outer = bsz * t_len
+                r_5d = r_sp_h.view(bt_outer, h_len, w_len, self.num_heads, self.head_dim)
+                k_5d = k_sp_h.view(bt_outer, h_len, w_len, self.num_heads, self.head_dim)
+                i_5d = iclr_h.view(bt_outer, h_len, w_len, self.num_heads, self.head_dim)
+                wsp_5d = w_sp_raw.view(bt_outer, h_len, w_len, self.num_heads, self.head_dim)
+                if v_h.is_contiguous():
+                    v_5d = v_h.view(bt_outer, h_len, w_len, self.num_heads, self.head_dim)
                 else:
-                    r_ax = r_6d.view(bsz * t_len * h_len, w_len, self.num_heads, self.head_dim)
-                    k_ax = k_6d.view(bsz * t_len * h_len, w_len, self.num_heads, self.head_dim)
-                    v_ax = v_6d.view(bsz * t_len * h_len, w_len, self.num_heads, self.head_dim)
-                    i_ax = i_6d.view(bsz * t_len * h_len, w_len, self.num_heads, self.head_dim)
-                    w_ax = wsp_6d.view(bsz * t_len * h_len, w_len, self.num_heads, self.head_dim)
+                    # Zero-copy 5D strided view directly over `rkvg` slice (saves 480 MB DRAM copy/layer!)
+                    s_l = v.stride(1)
+                    v_5d = torch.as_strided(
+                        v,
+                        size=(bt_outer, h_len, w_len, self.num_heads, self.head_dim),
+                        stride=(h_len * w_len * s_l, w_len * s_l, s_l, self.head_dim * v.stride(2), v.stride(2)),
+                    )
 
-                sp_h = triton_fused_bidir_param_wkv7(
-                    r=r_ax,
-                    w_raw=w_ax,
-                    k_raw=k_ax,
-                    v=v_ax,
-                    iclr=i_ax,
+                sp_5d = triton_chunk16_bidir_2d_wkv7(
+                    r_5d=r_5d,
+                    w_5d=wsp_5d,
+                    k_5d=k_5d,
+                    v_5d=v_5d,
+                    i_5d=i_5d,
                     k_k=self.k_k,
                     k_a=self.k_a,
                     r_k=self.r_k_sp,
                     w_bwd_delta=self.w0_sp_bwd_delta,
                     mix_bwd_raw=self.spatial_bwd_mix,
+                    scan_axis=self.scan_axis,
                 )
-                if self.scan_axis == "col":
-                    sp_6d = sp_h.view(bsz, t_len, w_len, h_len, self.num_heads, self.head_dim).permute(
-                        0, 1, 3, 2, 4, 5
-                    ).contiguous()
-                else:
-                    sp_6d = sp_h.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
+                sp_6d = sp_5d.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
 
                 if t_len > 1 or (self.config.enable_temporal_state_passing and (ctx.read_state or ctx.capture_state)):
                     if use_spatial_pool:
@@ -745,7 +802,7 @@ def build_spatiotemporal_rwkv7_block(
                         del raw_prev
 
                     want_capture = bool(self.carries_cross_chunk_state and ctx.capture_state)
-                    tmp_out, next_state = triton_fused_causal_param_wkv7(
+                    tmp_out, next_state = triton_chunk16_causal_wkv7(
                         r=r_tm,
                         w_raw=w_tm,
                         k_raw=k_tm,
@@ -781,6 +838,18 @@ def build_spatiotemporal_rwkv7_block(
                         combined_6d = sp_6d + self.temporal_mix * tmp_6d
                 else:
                     combined_6d = sp_6d
+
+                y_scaled = triton_fused_groupnorm_gate_scale(
+                    combined_6d=combined_6d,
+                    gn_module=self.ln_x,
+                    g_raw=g_raw,
+                    out_scale=self.out_scale,
+                    bsz=bsz,
+                    seq_len=seq_len,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                )
+                return self.o_proj(y_scaled)
             else:
                 # Exact autograd path (training / CPU / FLA / bidirectional temporal)
                 w_sp_fwd = -F.softplus(-w_sp_raw) - 0.5

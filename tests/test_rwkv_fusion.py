@@ -701,6 +701,79 @@ class RWKVFusionTestSuite(unittest.TestCase):
             out_sig_auto = f_pool(big_in.detach().requires_grad_(True), timestep=t_mid_sigma)[0].detach()
         self.assertLess((out_sig_fast - out_sig_auto).abs().max().item(), 5e-4)
 
+        # 11) Verify SM120 Chunk-16 TensorCore WKV7 (row & col zero-copy) + fused RoPE/3D-Shift/GroupNorm-Gate
+        #     at 14B head_dim=128 AND progressive Hybrid -> Pure RWKV-7 pinned-alpha layer inspection
+        from models.rwkv_video.spatiotemporal_rwkv7 import RWKVForwardContext, build_spatiotemporal_rwkv7_block
+        from models.rwkv_video.wan_surgery import inspect_checkpoint_layer_indices
+
+        if is_triton_available():
+            cfg_128 = RWKVVideoConfig(
+                fusion_mode=FusionMode.PURE_RWKV,
+                spatial_scan=SpatialScanMode.QUAD_ALTERNATING,
+                temporal_mode=TemporalMode.CHUNK_CAUSAL,
+                kernel_backend=KernelBackend.AUTO,
+                head_dim=128,
+            )
+            t_g, h_g, w_g = 5, 18, 20
+            l_g = t_g * h_g * w_g
+            ctx_128 = RWKVForwardContext()
+            ctx_128.grid_thw = (t_g, h_g, w_g)
+            ctx_128.read_state = True
+            ctx_128.capture_state = True
+            for axis_layer in (0, 1):
+                blk_128 = build_spatiotemporal_rwkv7_block(
+                    hidden_size=256,
+                    num_heads=2,
+                    layer_idx=axis_layer,
+                    config=cfg_128,
+                    context=ctx_128,
+                    is_first_rwkv_layer=(axis_layer == 0),
+                ).to(device=device, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    blk_128.token_shift_3d.weight.normal_(0.0, 0.05)
+                blk_128._shift_known_zero = False
+                x_128 = torch.randn(1, l_g, 256, device=device, dtype=torch.bfloat16)
+                ang_128 = torch.randn(1, l_g, 1, 64, device=device, dtype=torch.float32)
+                rot_c = torch.polar(torch.ones_like(ang_128), ang_128)
+                rot_tup = (torch.cos(ang_128).repeat_interleave(2, dim=-1), torch.sin(ang_128).repeat_interleave(2, dim=-1))
+
+                for rot_arg in (rot_c, rot_tup):
+                    ctx_128.state_bank.reset()
+                    ctx_128.v_first = None
+                    blk_128.eval()
+                    with torch.inference_mode():
+                        y_fast_1 = blk_128(x_128, rotary_emb=rot_arg)
+                        ctx_128.capture_state = False
+                        y_fast_2 = blk_128(x_128, rotary_emb=rot_arg)
+                        ctx_128.capture_state = True
+
+                    ctx_128.state_bank.reset()
+                    ctx_128.v_first = None
+                    blk_128.train()
+                    with torch.enable_grad():
+                        y_ref_1 = blk_128(x_128.detach().requires_grad_(True), rotary_emb=rot_arg).detach()
+                        ctx_128.capture_state = False
+                        y_ref_2 = blk_128(x_128.detach().requires_grad_(True), rotary_emb=rot_arg).detach()
+                        ctx_128.capture_state = True
+
+                    self.assertLess((y_fast_1.float() - y_ref_1.float()).abs().mean().item(), 5e-3)
+                    self.assertLess((y_fast_2.float() - y_ref_2.float()).abs().mean().item(), 5e-3)
+
+        with tempfile.TemporaryDirectory() as tmp_p2:
+            m_hyb = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
+            cfg_hyb = RWKVVideoConfig(fusion_mode=FusionMode.HYBRID_3_1, use_progressive_bridge=True, bridge_alpha=1.0, head_dim=32)
+            f_hyb, _, _ = fuse_rwkv7_into_wan_transformer(m_hyb, cfg_hyb)
+            prune_attention_bridges(f_hyb)
+            save_fused_rwkv_weights(f_hyb, cfg_hyb, tmp_p2, expert_prefix="transformer_2")
+            self.assertEqual(inspect_checkpoint_layer_indices(tmp_p2, "transformer_2"), [0, 1, 2])
+
+            m_pure = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
+            cfg_pure = RWKVVideoConfig(fusion_mode=FusionMode.PURE_RWKV, use_progressive_bridge=True, bridge_alpha=0.2, head_dim=32)
+            f_pure, _, _ = fuse_rwkv7_into_wan_transformer(m_pure, cfg_pure)
+            set_bridge_alpha(f_pure, 0.25, pinned_min_alpha_layers={0, 1, 2}, pinned_min_alpha=0.85)
+            self.assertAlmostEqual(f_pure.blocks[0].attn1._alpha_val, 0.85, places=5)
+            self.assertAlmostEqual(f_pure.blocks[3].attn1._alpha_val, 0.25, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

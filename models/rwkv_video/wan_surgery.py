@@ -156,6 +156,8 @@ def _build_progressive_bridge(
                     )
                     if isinstance(t_imm, tuple):
                         t_imm = t_imm[0]
+                if not any(p.requires_grad for p in self.rwkv.parameters()):
+                    return t_imm
                 with torch.enable_grad():
                     hs_det = hidden_states.detach()
                     s_imm = self.rwkv(
@@ -451,16 +453,24 @@ def fuse_rwkv7_into_wan_transformer(
     return transformer, context.state_bank, summary
 
 
-def set_bridge_alpha(transformer: Any, alpha: float) -> int:
+def set_bridge_alpha(
+    transformer: Any,
+    alpha: float,
+    pinned_min_alpha_layers: Optional[set[int]] = None,
+    pinned_min_alpha: float = 0.85,
+) -> int:
     """Update annealing blend factor `alpha` in [0.0, 1.0] across all ProgressiveAttentionRWKVBridge blocks."""
     updated = 0
-    for block in getattr(transformer, "blocks", []):
+    base_a = float(max(0.0, min(1.0, alpha)))
+    pin_a = float(max(base_a, min(1.0, pinned_min_alpha)))
+    for idx, block in enumerate(getattr(transformer, "blocks", [])):
         attn1 = getattr(block, "attn1", None)
         if getattr(attn1, "is_rwkv7_bridge", False):
-            attn1.set_alpha(alpha)
+            eff_a = pin_a if (pinned_min_alpha_layers and idx in pinned_min_alpha_layers) else base_a
+            attn1.set_alpha(eff_a)
             updated += 1
     if hasattr(transformer, "_rwkv_config"):
-        transformer._rwkv_config.bridge_alpha = float(max(0.0, min(1.0, alpha)))
+        transformer._rwkv_config.bridge_alpha = base_a
     return updated
 
 
@@ -547,6 +557,32 @@ def _read_raw_checkpoint_dict(ckpt_dir_or_file: Path) -> Optional[Dict[str, Any]
 
         return load_file(str(ckpt))
     return torch.load(str(ckpt), map_location="cpu", weights_only=True)
+
+
+def inspect_checkpoint_layer_indices(checkpoint_path: Path | str, target_expert: str = "transformer") -> List[int]:
+    """Return sorted block indices present in `checkpoint_path` for `target_expert`."""
+    delta = _read_raw_checkpoint_dict(Path(checkpoint_path))
+    if not delta:
+        return []
+    has_prefixed = any(k.startswith("transformer.") or k.startswith("transformer_2.") for k in delta)
+    indices: set[int] = set()
+    pref = f"{target_expert}."
+    for k in delta.keys():
+        sub_k = k
+        if has_prefixed:
+            if k.startswith(pref):
+                sub_k = k.removeprefix(pref)
+            elif target_expert == "transformer" and not k.startswith("transformer_2.") and k.startswith("blocks."):
+                sub_k = k
+            else:
+                continue
+        parts = sub_k.split(".", 3)
+        if len(parts) >= 3 and parts[0] == "blocks" and parts[2] == "attn1":
+            try:
+                indices.add(int(parts[1]))
+            except ValueError:
+                pass
+    return sorted(indices)
 
 
 def inspect_checkpoint_experts(checkpoint_path: Path | str) -> List[str]:

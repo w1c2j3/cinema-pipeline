@@ -109,16 +109,20 @@ class RWKVVideoBackend:
         )
 
     def load(self, device: Any, dtype: Any) -> Dict[str, Any]:
+        import gc
         import torch
 
         self.device = device
         self.dtype = torch.bfloat16 if self.config.bf16_locked else dtype
 
+        # Load on CPU first so replaced Wan `attn1` modules (up to 80 layers = 16.8B params / 33.6 GB!)
+        # are surgically pruned and garbage-collected BEFORE transferring weights over PCIe to GPU VRAM!
         self.pipe = load_wan22_i2v_pipeline(
             self.config.model_id,
             device=device,
             dtype=self.dtype,
             init_from_config=self.config.init_from_config,
+            move_to_device=False,
         )
         self.pipe.set_progress_bar_config(disable=True)
         if self.config.enable_vae_tiling and hasattr(self.pipe.vae, "enable_tiling"):
@@ -130,20 +134,45 @@ class RWKVVideoBackend:
         else:
             ckpt_experts = {"transformer", "transformer_2"} if transformer_2 is not None else {"transformer"}
 
+        # Skip redundant QKVO copy from Wan Attention when loading a trained standalone RWKV checkpoint
+        fuse_cfg = (
+            self.rwkv_config.model_copy(update={"warm_start_from_wan": False})
+            if (self.config.rwkv_checkpoint and not self.rwkv_config.use_progressive_bridge)
+            else self.rwkv_config
+        )
+
+        def _count_attn1_params(trans: Any, indices: List[int]) -> int:
+            blocks = getattr(trans, "blocks", [])
+            total = 0
+            for i in indices:
+                if 0 <= i < len(blocks) and hasattr(blocks[i], "attn1"):
+                    total += sum(int(p.numel()) for p in blocks[i].attn1.parameters())
+            return total
+
+        pruned_attn_layers = 0
+        pruned_attn_params = 0
         fused_experts: List[str] = []
         if "transformer" in ckpt_experts:
+            rep_1 = fuse_cfg.replaced_layer_indices(len(getattr(self.pipe.transformer, "blocks", [])))
+            if not fuse_cfg.use_progressive_bridge:
+                pruned_attn_layers += len(rep_1)
+                pruned_attn_params += _count_attn1_params(self.pipe.transformer, rep_1)
             _, self.state_bank, self.fusion_summary = fuse_rwkv7_into_wan_transformer(
                 self.pipe.transformer,
-                config=self.rwkv_config,
+                config=fuse_cfg,
                 freeze_non_rwkv=False,
             )
             self.context_1 = get_rwkv_context(self.pipe.transformer)
             fused_experts.append("transformer")
 
         if transformer_2 is not None and "transformer_2" in ckpt_experts:
+            rep_2 = fuse_cfg.replaced_layer_indices(len(getattr(transformer_2, "blocks", [])))
+            if not fuse_cfg.use_progressive_bridge:
+                pruned_attn_layers += len(rep_2)
+                pruned_attn_params += _count_attn1_params(transformer_2, rep_2)
             _, sb2, self.fusion_summary_2 = fuse_rwkv7_into_wan_transformer(
                 transformer_2,
-                config=self.rwkv_config,
+                config=fuse_cfg,
                 freeze_non_rwkv=False,
             )
             self.context_2 = get_rwkv_context(transformer_2)
@@ -174,6 +203,10 @@ class RWKVVideoBackend:
                     target_expert="transformer",
                 )
 
+        gc.collect()
+        self.pipe = self.pipe.to(device)
+        transformer_2 = getattr(self.pipe, "transformer_2", None)
+
         self.pipe.transformer.eval()
         if transformer_2 is not None:
             transformer_2.eval()
@@ -181,10 +214,12 @@ class RWKVVideoBackend:
             torch.cuda.empty_cache()
 
         if self.config.compile_model and hasattr(torch, "compile"):
+            # Use dynamic=True (no private per-shape CUDA Graph memory pools!) so 720p multi-segment + 17f state
+            # extraction share one Inductor graph within 96GB VRAM.
             if "transformer" in fused_experts:
-                self.pipe.transformer = torch.compile(self.pipe.transformer, mode="reduce-overhead")
+                self.pipe.transformer = torch.compile(self.pipe.transformer, mode="default", dynamic=True)
             if transformer_2 is not None and "transformer_2" in fused_experts:
-                self.pipe.transformer_2 = torch.compile(transformer_2, mode="reduce-overhead")
+                self.pipe.transformer_2 = torch.compile(transformer_2, mode="default", dynamic=True)
 
         return {
             "backend": self.backend_kind.value,
@@ -194,6 +229,9 @@ class RWKVVideoBackend:
             "supports_state_passing": self.rwkv_config.enable_temporal_state_passing,
             "dual_transformer_moe": transformer_2 is not None,
             "fused_experts": fused_experts,
+            "pruned_attention_layers": pruned_attn_layers,
+            "pruned_attention_params": pruned_attn_params,
+            "compile_enabled": bool(self.config.compile_model),
             "fusion_summary": self.fusion_summary.to_dict() if self.fusion_summary else None,
             "fusion_summary_2": self.fusion_summary_2.to_dict() if self.fusion_summary_2 else None,
             "checkpoint_loaded": self.ckpt_report,
