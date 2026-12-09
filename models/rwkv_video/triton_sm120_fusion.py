@@ -106,6 +106,7 @@ def _ensure_sm120_kernels():
         B_INNER,
         T_LEN,
         H_HEADS,
+        DECAY_BIAS,
         N: tl.constexpr,
         BV: tl.constexpr,
         BC: tl.constexpr,
@@ -154,7 +155,7 @@ def _ensure_sm120_kernels():
 
             neg_w = -w_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
-            w_log = tl.where(mask_t[:, None], tl.minimum(tl.maximum(-sp_w - 0.5, -9.5), 0.0), 0.0)
+            w_log = tl.where(mask_t[:, None], tl.minimum(tl.maximum(-sp_w - DECAY_BIAS, -9.5), 0.0), 0.0)
 
             kk_un = k_raw * kk_param
             inv_n = tl.rsqrt(tl.sum(kk_un * kk_un, axis=1, keep_dims=True) + 1e-12)
@@ -228,7 +229,7 @@ def _ensure_sm120_kernels():
 
             neg_w = -w_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
-            w_log = tl.where(mask_t[:, None], tl.minimum(tl.maximum(-sp_w - 0.5, -9.5), 0.0), 0.0)
+            w_log = tl.where(mask_t[:, None], tl.minimum(tl.maximum(-sp_w - DECAY_BIAS, -9.5), 0.0), 0.0)
 
             kk_un = k_raw * kk_param
             inv_n = tl.rsqrt(tl.sum(kk_un * kk_un, axis=1, keep_dims=True) + 1e-12)
@@ -325,6 +326,7 @@ def _ensure_sm120_kernels():
         s_s0h,
         T_LEN,
         H_HEADS,
+        DECAY_BIAS,
         HAS_S0: tl.constexpr,
         SAVE_SF: tl.constexpr,
         ADD_TO_Y: tl.constexpr,
@@ -377,7 +379,7 @@ def _ensure_sm120_kernels():
 
             neg_w = -w_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
-            w_log = tl.where(mask_t[:, None], tl.minimum(tl.maximum(-sp_w - 0.5, -9.5), 0.0), 0.0)
+            w_log = tl.where(mask_t[:, None], tl.minimum(tl.maximum(-sp_w - DECAY_BIAS, -9.5), 0.0), 0.0)
 
             kk_un = k_raw * kk_param
             inv_n = tl.rsqrt(tl.sum(kk_un * kk_un, axis=1, keep_dims=True) + 1e-12)
@@ -659,6 +661,7 @@ def triton_chunk16_bidir_2d_wkv7(
     w_bwd_delta: Any,
     mix_bwd_raw: Any,
     scan_axis: str = "row",
+    decay_bias: float = 0.5,
 ) -> Any:
     """Zero-copy 2D-strided `[B_outer, H, W, Heads, HeadDim]` Spatial Bidirectional WKV7 on SM120 TensorCores."""
     import torch
@@ -675,7 +678,9 @@ def triton_chunk16_bidir_2d_wkv7(
             k_ax = k_5d.permute(0, 2, 1, 3, 4).reshape(b_outer * w_len, h_len, n_heads, head_dim)
             v_ax = v_5d.permute(0, 2, 1, 3, 4).reshape(b_outer * w_len, h_len, n_heads, head_dim)
             i_ax = i_5d.permute(0, 2, 1, 3, 4).reshape(b_outer * w_len, h_len, n_heads, head_dim)
-            y_ax = triton_fused_bidir_param_wkv7(r_ax, w_ax, k_ax, v_ax, i_ax, k_k, k_a, r_k, w_bwd_delta, mix_bwd_raw)
+            y_ax = triton_fused_bidir_param_wkv7(
+                r_ax, w_ax, k_ax, v_ax, i_ax, k_k, k_a, r_k, w_bwd_delta, mix_bwd_raw, decay_bias=decay_bias
+            )
             return y_ax.view(b_outer, w_len, h_len, n_heads, head_dim).permute(0, 2, 1, 3, 4).contiguous()
         y_ax = triton_fused_bidir_param_wkv7(
             r_5d.reshape(b_outer * h_len, w_len, n_heads, head_dim),
@@ -688,6 +693,7 @@ def triton_chunk16_bidir_2d_wkv7(
             r_k,
             w_bwd_delta,
             mix_bwd_raw,
+            decay_bias=decay_bias,
         )
         return y_ax.view(b_outer, h_len, w_len, n_heads, head_dim)
 
@@ -756,6 +762,7 @@ def triton_chunk16_bidir_2d_wkv7(
         b_inner,
         seq_len,
         n_heads,
+        float(decay_bias),
         N=head_dim,
         BV=bv,
         BC=16,
@@ -778,6 +785,7 @@ def triton_chunk16_causal_wkv7(
     output_final_state: bool = False,
     out_inplace: Optional[Any] = None,
     res_scale: Any = 1.0,
+    decay_bias: float = 0.5,
 ) -> Tuple[Any, Optional[Any]]:
     """Chunk-16 SM120 TensorCore Causal Temporal WKV7 with zero-read in-place residual & FP32 state."""
     import torch
@@ -798,6 +806,7 @@ def triton_chunk16_causal_wkv7(
             output_final_state=output_final_state,
             out_inplace=out_inplace,
             res_scale=res_scale,
+            decay_bias=decay_bias,
         )
 
     _, k_causal, _, _, _ = _ensure_sm120_kernels()
@@ -873,6 +882,7 @@ def triton_chunk16_causal_wkv7(
         s0_c.stride(1) if has_s0 else (sf.stride(1) if output_final_state else 0),
         seq_len,
         n_heads,
+        float(decay_bias),
         HAS_S0=has_s0,
         SAVE_SF=output_final_state,
         ADD_TO_Y=add_to_y,

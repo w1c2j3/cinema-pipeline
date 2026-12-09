@@ -87,8 +87,13 @@ def build_unipc_expert_schedule_sigmas(
     s = max(1.0, float(flow_shift))
     raw_sigmas = np.linspace(1.0, 1.0 / 1000.0, n + 1)[:-1]
     shifted = (s * raw_sigmas) / (1.0 + (s - 1.0) * raw_sigmas)
-    t_ints = np.round(shifted * 999.0).clip(1.0, 999.0)
-    exact_sigmas = (t_ints / 1000.0).tolist()
+    exact_sigmas: List[float] = []
+    for idx_s, sg_val in enumerate(shifted.tolist()):
+        if idx_s == 0:
+            # Exact UniPC Step 0: pure Gaussian noise sigma=1.0 paired with integer timestep 999.0!
+            exact_sigmas.append(1.0)
+        else:
+            exact_sigmas.append(float(np.clip(np.round(sg_val * 999.0), 1.0, 999.0)) / 1000.0)
 
     if is_high_noise_expert:
         filt = [sg for sg in exact_sigmas if sg >= sigma_min - 1e-4]
@@ -100,8 +105,8 @@ def build_unipc_expert_schedule_sigmas(
     weights: List[float] = []
     for sg in filt:
         if is_high_noise_expert:
-            # Oversample Step-0 `t=999` and Step-1 `t=978` where macro-motion trajectories initialize from pure noise
-            w = 3.0 if sg >= 0.995 else (2.0 if sg >= 0.970 else 1.1)
+            # Strongly oversample Step-0 pure-noise `sigma=1.0` (`t=999`) and Step-1 `t=978..982` where CFG=5.5 macro-trajectories initialize
+            w = 4.5 if sg >= 0.9995 else (2.5 if sg >= 0.970 else 1.2)
         else:
             # Oversample low-noise final refinement steps (`t <= 420`, especially `t = 301, 168`)
             w = 4.0 if sg <= 0.20 else (3.0 if sg <= 0.35 else (2.0 if sg <= 0.45 else 1.0))
@@ -195,6 +200,23 @@ def main() -> None:
     parser.add_argument("--temporal-grid-w", type=int, default=256)
     parser.add_argument("--temporal-max-layer-mb", type=float, default=16384.0)
     parser.add_argument("--state-pass-scale", type=float, default=0.30)
+    parser.add_argument(
+        "--decay-floor-bias",
+        type=float,
+        default=0.50,
+        help="Positive log-decay floor in -softplus(-w)-bias (0.50 legacy Hybrid; 0.02 Pure RWKV-7 unlocks 0.9802 long-range memory)",
+    )
+    parser.add_argument(
+        "--enable-keyframe-state",
+        action="store_true",
+        help="Enable translation-invariant Frame-0 RWKV-7 associative state S_kf on anchor layers (100%% Pure RWKV-7)",
+    )
+    parser.add_argument(
+        "--prefer-720p-prob",
+        type=float,
+        default=0.0,
+        help="When >0 and >=720p shards exist, sample >=720p shape buckets with at least this probability",
+    )
     parser.add_argument(
         "--cfg-neg-prob",
         type=float,
@@ -354,6 +376,8 @@ def main() -> None:
         temporal_grid_max_w=args.temporal_grid_w,
         temporal_max_state_mb_per_layer=args.temporal_max_layer_mb,
         state_pass_scale=args.state_pass_scale,
+        decay_floor_bias=args.decay_floor_bias,
+        enable_keyframe_rwkv_state=bool(args.enable_keyframe_state),
         use_progressive_bridge=use_bridge,
         bridge_alpha=0.0 if args.stage == "align" else args.alpha_start,
         base_model_id=model_id,
@@ -477,18 +501,38 @@ def main() -> None:
         )
         if g["params"]
     ]
-    base_lrs = [float(g["lr"]) for g in param_groups]
-    if world_size > 1 and dist.is_initialized():
-        from torch.distributed.optim import ZeroRedundancyOptimizer
+    # ZeRO-1 Sharded True-FP32 Master Weight Fused AdamW:
+    # Eliminates 100% of BF16 optimizer quantization underflow (`|lr * step| < 0.5 ULP` on w0_tmp, w0_sp, norm_r/k,
+    # and dense QKVO) while sharding FP32 master weights + AdamW states evenly across ranks (~83 GiB peak VRAM on 40L!).
+    param_to_idx: Dict[int, int] = {id(p): idx_p for idx_p, p in enumerate(trainable_params)}
+    rank_loads = [0 for _ in range(max(1, world_size))]
+    param_owners = [0 for _ in trainable_params]
+    for idx_p, p in enumerate(trainable_params):
+        best_r = min(range(max(1, world_size)), key=lambda r_i: rank_loads[r_i])
+        param_owners[idx_p] = best_r
+        rank_loads[best_r] += int(p.numel())
 
-        opt = ZeroRedundancyOptimizer(
-            param_groups,
-            optimizer_class=torch.optim.AdamW,
-            lr=args.lr,
-            fused=(not is_rocm),
-        )
-    else:
-        opt = torch.optim.AdamW(param_groups, lr=args.lr, fused=(not is_rocm))
+    master_map: Dict[int, Any] = {}
+    master_param_groups: List[Dict[str, Any]] = []
+    base_lrs: List[float] = []
+    for g in param_groups:
+        owned_masters: List[Any] = []
+        for p in g["params"]:
+            idx_p = param_to_idx[id(p)]
+            if param_owners[idx_p] == rank:
+                m_p = torch.nn.Parameter(p.detach().float())
+                master_map[idx_p] = m_p
+                owned_masters.append(m_p)
+        if owned_masters:
+            master_param_groups.append(
+                {"params": owned_masters, "lr": float(g["lr"]), "weight_decay": float(g["weight_decay"])}
+            )
+            base_lrs.append(float(g["lr"]))
+    if not master_param_groups:
+        dummy_p = torch.nn.Parameter(torch.zeros(1, device=device, dtype=torch.float32))
+        master_param_groups = [{"params": [dummy_p], "lr": float(args.lr), "weight_decay": 0.0}]
+        base_lrs = [float(args.lr)]
+    opt = torch.optim.AdamW(master_param_groups, lr=args.lr, fused=(not is_rocm))
 
     sigma_min, sigma_max = resolve_expert_timestep_bounds(
         target_expert=args.target_expert,
@@ -523,14 +567,27 @@ def main() -> None:
 
     def _build_synced_step_batches() -> List[List[int]]:
         global_bsz = args.batch_size * world_size
-        step_batches: List[List[int]] = []
-        for idxs in shape_buckets.values():
+        hi_batches: List[List[int]] = []
+        lo_batches: List[List[int]] = []
+        for s_key, idxs in shape_buckets.items():
             pool = list(idxs)
             sync_rng.shuffle(pool)
             while len(pool) % global_bsz != 0:
                 pool.append(pool[len(pool) % len(idxs)])
+            target_list = hi_batches if int(s_key[1]) >= 720 else lo_batches
             for off in range(0, len(pool), global_bsz):
-                step_batches.append(pool[off : off + global_bsz])
+                target_list.append(pool[off : off + global_bsz])
+        if args.prefer_720p_prob > 0.0 and hi_batches and lo_batches:
+            p_hi = min(0.95, max(0.05, float(args.prefer_720p_prob)))
+            needed_hi = int(round((p_hi / max(1e-4, 1.0 - p_hi)) * len(lo_batches)))
+            expanded_hi: List[List[int]] = []
+            while len(expanded_hi) < max(len(hi_batches), needed_hi):
+                shuf = list(hi_batches)
+                sync_rng.shuffle(shuf)
+                expanded_hi.extend(shuf)
+            step_batches = expanded_hi[: max(len(hi_batches), needed_hi)] + lo_batches
+        else:
+            step_batches = hi_batches + lo_batches
         sync_rng.shuffle(step_batches)
         return step_batches
 
@@ -681,6 +738,8 @@ def main() -> None:
         if unipc_sigmas and args.unipc_schedule_prob > 0.0 and rank_rng.random() < args.unipc_schedule_prob:
             chosen = rank_rng.choices(unipc_sigmas, weights=unipc_weights, k=len(idx_list))
             sigma = torch.tensor(chosen, device=device, dtype=torch.float32)
+            # Match UniPCMultistepScheduler integer timestep convention: sigma=1.0 -> t=999.0, else round(sigma*1000)
+            t_val = torch.where(sigma >= 0.9995, torch.full_like(sigma, 999.0), torch.round(sigma * 1000.0).clamp(1.0, 999.0))
         else:
             sigma = sample_flow_shifted_sigmas(
                 batch_size=len(idx_list),
@@ -689,7 +748,7 @@ def main() -> None:
                 flow_shift=eff_flow_shift,
                 device=device,
             )
-        t_val = (sigma * 1000.0).to(dtype=dtype)
+            t_val = (sigma * 999.0).clamp(1.0, 999.0)
         s_view = sigma.view(-1, 1, 1, 1, 1).to(dtype=dtype)
         noisy = (1.0 - s_view) * lat_b + s_view * noise
         target = noise - lat_b
@@ -704,6 +763,8 @@ def main() -> None:
         )
         extra_kw = {"encoder_hidden_states_image": img_emb_b} if img_emb_b is not None else {}
 
+        for p in trainable_params:
+            p.grad = None
         opt.zero_grad(set_to_none=True)
 
         if args.stage == "align":
@@ -876,7 +937,18 @@ def main() -> None:
                         dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+        for idx_p, p in enumerate(trainable_params):
+            if param_owners[idx_p] == rank and p.grad is not None:
+                master_map[idx_p].grad = p.grad.float()
+            p.grad = None
         opt.step()
+        with torch.no_grad():
+            for idx_p, m_p in master_map.items():
+                trainable_params[idx_p].copy_(m_p.to(dtype=trainable_params[idx_p].dtype))
+                m_p.grad = None
+            if world_size > 1 and dist.is_initialized():
+                for idx_p, p in enumerate(trainable_params):
+                    dist.broadcast(p.data, src=param_owners[idx_p])
         losses.append(step_loss_val)
 
     torch.cuda.synchronize(device)

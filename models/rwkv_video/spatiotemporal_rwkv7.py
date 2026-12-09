@@ -252,26 +252,18 @@ def _apply_wan_rotary_emb(x_bh: Any, rotary_emb: Any) -> Any:
     return x_bh
 
 
-def build_spatiotemporal_rwkv7_block(
-    hidden_size: int,
-    num_heads: int,
-    layer_idx: int,
-    config: RWKVVideoConfig,
-    context: Optional[RWKVForwardContext] = None,
-    state_bank: Optional[RWKVStateBank] = None,
-    is_first_rwkv_layer: bool = False,
-):
-    """Instantiate a fused SpatioTemporalRWKV7TimeMix PyTorch module (lazy torch import)."""
+_CACHED_RWKV7_CLASSES: Optional[Tuple[Any, Any]] = None
+
+
+def _get_rwkv7_module_classes() -> Tuple[Any, Any]:
+    """Build single module-scoped (_RMSNormCompat, SpatioTemporalRWKV7TimeMix) classes once so torch.compile sees 1 type_id across all 40 blocks."""
+    global _CACHED_RWKV7_CLASSES
+    if _CACHED_RWKV7_CLASSES is not None:
+        return _CACHED_RWKV7_CLASSES
+
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-
-    head_dim = hidden_size // num_heads
-    if head_dim * num_heads != hidden_size:
-        raise ValueError(f"hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads})")
-
-    if context is None:
-        context = RWKVForwardContext(state_bank=state_bank or RWKVStateBank())
 
     class _RMSNormCompat(nn.Module):
         """Lightweight RMSNorm matching Diffusers Wan `norm_q`/`norm_k` (`rms_norm_across_heads`)."""
@@ -294,13 +286,23 @@ def build_spatiotemporal_rwkv7_block(
 
         is_rwkv7_fused = True
 
-        def __init__(self):
+        def __init__(
+            self,
+            hidden_size: int,
+            num_heads: int,
+            head_dim: int,
+            layer_idx: int,
+            config: RWKVVideoConfig,
+            context: RWKVForwardContext,
+            is_first_rwkv_layer: bool = False,
+        ):
             super().__init__()
             self.hidden_size = hidden_size
             self.num_heads = num_heads
             self.head_dim = head_dim
             self.layer_idx = layer_idx
             self.config = config
+            self.is_first_rwkv_layer = bool(is_first_rwkv_layer)
             self.scan_axis = config.scan_orientation_for_layer(layer_idx)
             self._context = context
             stride_sp = max(1, int(getattr(config, "state_pass_layer_stride", 1)))
@@ -309,6 +311,7 @@ def build_spatiotemporal_rwkv7_block(
             self.carries_cross_chunk_state = bool(
                 config.enable_temporal_state_passing and ((ord_idx % stride_sp) == 0)
             )
+            self.has_kf_state = bool(getattr(config, "enable_keyframe_rwkv_state", False) and (layer_idx % 4 == 3))
 
             lw = min(config.low_rank_decay_dim, hidden_size)
             la = min(config.low_rank_iclr_dim, hidden_size)
@@ -373,6 +376,7 @@ def build_spatiotemporal_rwkv7_block(
 
             self.spatial_bwd_mix = nn.Parameter(torch.tensor(0.0))  # sigmoid(0) = 0.5 balanced fwd/bwd
             self.temporal_mix = nn.Parameter(torch.tensor(0.25))
+            self.kf_mix = nn.Parameter(torch.zeros(num_heads)) if self.has_kf_state else None
 
             # 4) GroupNorm + gated output projection
             self.ln_x = nn.GroupNorm(num_heads, hidden_size, eps=64e-5)
@@ -675,7 +679,7 @@ def build_spatiotemporal_rwkv7_block(
 
             # 3) RWKV-7 Goose cross-layer v_first value residual (checkpoint-recompute deterministic via v_first_layer_idx!)
             if self.config.enable_v_first:
-                if is_first_rwkv_layer or ctx.v_first is None or ctx.v_first_layer_idx == self.layer_idx or ctx.v_first.shape != v.shape:
+                if self.is_first_rwkv_layer or ctx.v_first is None or ctx.v_first_layer_idx == self.layer_idx or ctx.v_first.shape != v.shape:
                     ctx.v_first = v.detach() if self.training else v
                     ctx.v_first_layer_idx = self.layer_idx
                 elif self.v_lora_down is not None and self.v_lora_up is not None and self.v0 is not None:
@@ -730,6 +734,8 @@ def build_spatiotemporal_rwkv7_block(
                 else v.contiguous().view(bsz, seq_len, self.num_heads, self.head_dim)
             )
             iclr_h = iclr.view(bsz, seq_len, self.num_heads, self.head_dim)
+            decay_bias = float(getattr(self.config, "decay_floor_bias", 0.5))
+            do_kf_state = bool(self.has_kf_state and self.kf_mix is not None and t_len > 1)
 
             if use_param_triton:
                 bt_outer = bsz * t_len
@@ -760,8 +766,10 @@ def build_spatiotemporal_rwkv7_block(
                     w_bwd_delta=self.w0_sp_bwd_delta,
                     mix_bwd_raw=self.spatial_bwd_mix,
                     scan_axis=self.scan_axis,
+                    decay_bias=decay_bias,
                 )
                 sp_6d = sp_5d.view(bsz, t_len, h_len, w_len, self.num_heads, self.head_dim)
+                v_kf0 = sp_6d[:, 0].clone().view(bsz * h_len, w_len, self.num_heads, self.head_dim) if do_kf_state else None
 
                 if t_len > 1 or (self.config.enable_temporal_state_passing and (ctx.read_state or ctx.capture_state)):
                     if use_spatial_pool:
@@ -820,6 +828,7 @@ def build_spatiotemporal_rwkv7_block(
                         output_final_state=want_capture,
                         out_inplace=out_in,
                         res_scale=self.temporal_mix,
+                        decay_bias=decay_bias,
                     )
                     if want_capture and next_state is not None:
                         ctx.state_bank.set(
@@ -844,6 +853,39 @@ def build_spatiotemporal_rwkv7_block(
                 else:
                     combined_6d = sp_6d
 
+                if do_kf_state and v_kf0 is not None and self.kf_mix is not None:
+                    hw = h_len * w_len
+                    r_kf0 = r_h_unrot[:, :hw].reshape(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    k_kf0 = k_h_unrot[:, :hw].reshape(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    i_kf0 = iclr_h[:, :hw].reshape(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    w_kf0 = w_sp_raw.view(bsz, seq_len, self.num_heads, self.head_dim)[:, :hw].reshape(
+                        bsz * h_len, w_len, self.num_heads, self.head_dim
+                    )
+                    _, s_rows = triton_chunk16_causal_wkv7(
+                        r=r_kf0,
+                        w_raw=w_kf0,
+                        k_raw=k_kf0,
+                        v=v_kf0,
+                        iclr=i_kf0,
+                        k_k=self.k_k,
+                        k_a=self.k_a,
+                        r_k=self.r_k_sp,
+                        initial_state=None,
+                        output_final_state=True,
+                        decay_bias=decay_bias,
+                    )
+                    assert s_rows is not None
+                    s_kf = s_rows.view(bsz, h_len, self.num_heads, self.head_dim, self.head_dim).mean(dim=1)
+                    l_rest = (t_len - 1) * hw
+                    r_rest = r_h_unrot[:, hw:].reshape(bsz, l_rest, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+                    y_kf = (
+                        torch.matmul(r_rest, s_kf.to(dtype=r_rest.dtype).transpose(-1, -2))
+                        .permute(0, 2, 1, 3)
+                        .reshape(bsz, t_len - 1, h_len, w_len, self.num_heads, self.head_dim)
+                    )
+                    kf_gate = self.kf_mix.to(dtype=y_kf.dtype).view(1, 1, 1, 1, self.num_heads, 1)
+                    combined_6d[:, 1:].add_(kf_gate * y_kf)
+
                 y_scaled = triton_fused_groupnorm_gate_scale(
                     combined_6d=combined_6d,
                     gn_module=self.ln_x,
@@ -857,8 +899,8 @@ def build_spatiotemporal_rwkv7_block(
                 return self.o_proj(y_scaled)
             else:
                 # Exact autograd path (training / CPU / FLA / bidirectional temporal)
-                w_sp_fwd = -F.softplus(-w_sp_raw) - 0.5
-                w_sp_bwd = -F.softplus(-(w_sp_raw + self.w0_sp_bwd_delta)) - 0.5
+                w_sp_fwd = -F.softplus(-w_sp_raw) - decay_bias
+                w_sp_bwd = -F.softplus(-(w_sp_raw + self.w0_sp_bwd_delta)) - decay_bias
 
                 k_sp_flat = k_sp_h.reshape(bsz, seq_len, dim)
                 kk_sp = F.normalize((k_sp_flat * self.k_k).view(bsz, seq_len, self.num_heads, self.head_dim), dim=-1, p=2.0)
@@ -937,7 +979,7 @@ def build_spatiotemporal_rwkv7_block(
                         i_tm = self._pool_spatial_for_temporal(iclr_h, bsz, t_len, h_len, w_len, th, tw, dim, self.num_heads, self.head_dim, mh_down, mw_down)
                         w_raw_tm = self._pool_spatial_for_temporal(w_tmp_raw, bsz, t_len, h_len, w_len, th, tw, dim, self.num_heads, self.head_dim, mh_down, mw_down)
 
-                        w_tm = -F.softplus(-w_raw_tm) - 0.5
+                        w_tm = -F.softplus(-w_raw_tm) - decay_bias
                         kk_p = self.k_k.view(1, 1, self.num_heads, self.head_dim)
                         ka_p = self.k_a.view(1, 1, self.num_heads, self.head_dim)
                         kk_tm = F.normalize(k_raw_tm * kk_p, dim=-1, p=2.0)
@@ -945,7 +987,7 @@ def build_spatiotemporal_rwkv7_block(
                         a_tm = -kk_tm
                         b_tm = kk_tm * i_tm
                     else:
-                        w_tmp = -F.softplus(-w_tmp_raw) - 0.5
+                        w_tmp = -F.softplus(-w_tmp_raw) - decay_bias
                         if r_tm_src_h is r_sp_h:
                             k_eff_tm, a_tm_src_h, b_tm_src_h = k_eff_sp, a_sp_h, b_sp_h
                         else:
@@ -1062,10 +1104,78 @@ def build_spatiotemporal_rwkv7_block(
                 else:
                     combined_6d = sp_6d
 
+                if do_kf_state and self.kf_mix is not None:
+                    hw = h_len * w_len
+                    r_kf0 = r_h_unrot[:, :hw].reshape(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    k_kf0_raw = k_h_unrot[:, :hw].reshape(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    v_kf0 = sp_6d[:, 0].contiguous().view(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    i_kf0 = iclr_h[:, :hw].reshape(bsz * h_len, w_len, self.num_heads, self.head_dim)
+                    w_kf0 = w_sp_fwd.view(bsz, seq_len, self.num_heads, self.head_dim)[:, :hw].reshape(
+                        bsz * h_len, w_len, self.num_heads, self.head_dim
+                    )
+                    kk_p = self.k_k.view(1, 1, self.num_heads, self.head_dim)
+                    ka_p = self.k_a.view(1, 1, self.num_heads, self.head_dim)
+                    kk_kf0 = F.normalize(k_kf0_raw * kk_p, dim=-1, p=2.0)
+                    k_kf0 = k_kf0_raw * (1.0 + (i_kf0 - 1.0) * ka_p)
+                    _, s_rows = wkv7_forward(
+                        r=r_kf0,
+                        w=w_kf0,
+                        k=k_kf0,
+                        v=v_kf0,
+                        a=-kk_kf0,
+                        b=kk_kf0 * i_kf0,
+                        r_k=self.r_k_sp,
+                        initial_state=None,
+                        output_final_state=True,
+                        reverse=False,
+                        kernel_backend=self.config.kernel_backend,
+                    )
+                    assert s_rows is not None
+                    s_kf = s_rows.view(bsz, h_len, self.num_heads, self.head_dim, self.head_dim).mean(dim=1)
+                    l_rest = (t_len - 1) * hw
+                    r_rest = r_h_unrot[:, hw:].reshape(bsz, l_rest, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+                    y_kf = (
+                        torch.matmul(r_rest, s_kf.to(dtype=r_rest.dtype).transpose(-1, -2))
+                        .permute(0, 2, 1, 3)
+                        .reshape(bsz, t_len - 1, h_len, w_len, self.num_heads, self.head_dim)
+                    )
+                    kf_gate = self.kf_mix.to(dtype=y_kf.dtype).view(1, 1, 1, 1, self.num_heads, 1)
+                    combined_6d = torch.cat([combined_6d[:, :1], combined_6d[:, 1:] + kf_gate * y_kf], dim=1)
+
             # GroupNorm + RWKV-7 data-dependent sigmoid output gate g + warm-started o_proj
             y = combined_6d.reshape(bsz * seq_len, dim)
             y = self.ln_x(y).view(bsz, seq_len, dim)
             y = y * torch.sigmoid(g_raw)
             return self.out_scale * self.o_proj(y)
 
-    return SpatioTemporalRWKV7TimeMix()
+    _CACHED_RWKV7_CLASSES = (_RMSNormCompat, SpatioTemporalRWKV7TimeMix)
+    return _CACHED_RWKV7_CLASSES
+
+
+def build_spatiotemporal_rwkv7_block(
+    hidden_size: int,
+    num_heads: int,
+    layer_idx: int,
+    config: RWKVVideoConfig,
+    context: Optional[RWKVForwardContext] = None,
+    state_bank: Optional[RWKVStateBank] = None,
+    is_first_rwkv_layer: bool = False,
+):
+    """Instantiate a fused SpatioTemporalRWKV7TimeMix PyTorch module (single shared class for torch.compile)."""
+    head_dim = hidden_size // num_heads
+    if head_dim * num_heads != hidden_size:
+        raise ValueError(f"hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads})")
+
+    if context is None:
+        context = RWKVForwardContext(state_bank=state_bank or RWKVStateBank())
+
+    _, cls_rwkv = _get_rwkv7_module_classes()
+    return cls_rwkv(
+        hidden_size=hidden_size,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        layer_idx=layer_idx,
+        config=config,
+        context=context,
+        is_first_rwkv_layer=is_first_rwkv_layer,
+    )

@@ -116,6 +116,16 @@ class RWKVVideoConfig(BaseModel):
         le=40,
         description="Carry cross-chunk RWKVStateBank on every N-th replaced RWKV layer (1=all layers, 5=6 anchor layers -> 5x faster PCIe & 5x lower RAM while keeping 100% unpooled intra-chunk Temporal WKV7 on all 30 layers!).",
     )
+    decay_floor_bias: float = Field(
+        default=0.5,
+        ge=0.001,
+        le=2.0,
+        description="Positive log-decay floor c in `log_w = -softplus(-w_raw) - c` (0.5 legacy Hybrid default; 0.02 for Pure RWKV-7 unlocks exp(-0.02)=0.9802 long-range spatial/temporal retention).",
+    )
+    enable_keyframe_rwkv_state: bool = Field(
+        default=False,
+        description="On every 4th RWKV layer (anchor layers), summarize frame t=0 into a translation-invariant O(1) RWKV-7 delta-rule associative state S_kf [B, H, D, D] and query from frames t>=1 (100% Pure RWKV-7, zero self-attention).",
+    )
     offload_state_to_cpu: bool = Field(
         default=True,
         description="Offload RWKVStateBank tensors to pinned CPU RAM between clips/experts to save GPU VRAM.",

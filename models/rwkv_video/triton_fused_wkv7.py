@@ -228,6 +228,7 @@ def _ensure_triton_kernels():
         s_yd,
         T,
         H,
+        DECAY_BIAS,
         N: tl.constexpr,
         BV: tl.constexpr,
     ):
@@ -267,7 +268,7 @@ def _ensure_triton_kernels():
 
             neg_w = -wt_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
-            w_log = tl.minimum(tl.maximum(-sp_w - 0.5, -30.0), 0.0)
+            w_log = tl.minimum(tl.maximum(-sp_w - DECAY_BIAS, -30.0), 0.0)
             wd = tl.exp(w_log)
 
             kk_unnorm = kt_raw * kk_param
@@ -296,7 +297,7 @@ def _ensure_triton_kernels():
 
             neg_w = -wt_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
-            w_log = tl.minimum(tl.maximum(-sp_w - 0.5, -30.0), 0.0)
+            w_log = tl.minimum(tl.maximum(-sp_w - DECAY_BIAS, -30.0), 0.0)
             wd = tl.exp(w_log)
 
             kk_unnorm = kt_raw * kk_param
@@ -357,6 +358,7 @@ def _ensure_triton_kernels():
         s_s0h,
         T,
         H,
+        DECAY_BIAS,
         HAS_S0: tl.constexpr,
         SAVE_SF: tl.constexpr,
         ADD_TO_Y: tl.constexpr,
@@ -399,7 +401,7 @@ def _ensure_triton_kernels():
 
             neg_w = -wt_raw
             sp_w = tl.maximum(neg_w, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(neg_w)))
-            w_log = tl.minimum(tl.maximum(-sp_w - 0.5, -30.0), 0.0)
+            w_log = tl.minimum(tl.maximum(-sp_w - DECAY_BIAS, -30.0), 0.0)
             wd = tl.exp(w_log)
 
             kk_unnorm = kt_raw * kk_param
@@ -613,6 +615,7 @@ def triton_fused_bidir_param_wkv7(
     r_k: Any,
     w_bwd_delta: Any,
     mix_bwd_raw: Any,
+    decay_bias: float = 0.5,
 ) -> Any:
     """Zero-copy single-launch Bidirectional WKV7 with in-register fusion & GPU-resident mix scalar."""
     import torch
@@ -670,6 +673,7 @@ def triton_fused_bidir_param_wkv7(
         y.stride(3),
         seq_len,
         n_heads,
+        float(decay_bias),
         N=head_dim,
         BV=bv,
         num_warps=1,
@@ -690,6 +694,7 @@ def triton_fused_causal_param_wkv7(
     output_final_state: bool = False,
     out_inplace: Optional[Any] = None,
     res_scale: Any = 1.0,
+    decay_bias: float = 0.5,
 ) -> Tuple[Any, Optional[Any]]:
     """Zero-copy Causal Temporal WKV7 with in-register fusion & GPU-resident res_scale scalar."""
     import torch
@@ -767,6 +772,7 @@ def triton_fused_causal_param_wkv7(
         s0_c.stride(1) if has_s0 else (sf.stride(1) if output_final_state else 0),
         seq_len,
         n_heads,
+        float(decay_bias),
         HAS_S0=has_s0,
         SAVE_SF=output_final_state,
         ADD_TO_Y=add_to_y,

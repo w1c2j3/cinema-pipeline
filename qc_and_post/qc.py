@@ -372,14 +372,78 @@ def evaluate_video_clip_qc(
     )
 
 
+def _compute_structural_fidelity_metrics(wan_source: Any, rwkv_source: Any) -> Tuple[float, float, float]:
+    """Compute frame-aligned PSNR (dB), mean 8x8-patch SSIM, and tail-quarter SSIM between baseline & candidate videos.
+
+    Eliminates false-positive acceptance when global luminance/Laplacian stats look normal while local facial
+    geometry, moving limbs, or multi-segment structure have drifted or melted.
+    """
+    import math
+    import numpy as np
+
+    w_frames = _extract_frame_bytes_list(wan_source)
+    r_frames = _extract_frame_bytes_list(rwkv_source)
+    if not w_frames or not r_frames:
+        return (0.0, 0.0, 0.0)
+
+    n = min(len(w_frames), len(r_frames))
+    sample_idxs = sorted({0, n // 4, n // 2, (3 * n) // 4, max(0, n - 2), n - 1})
+    psnrs: List[float] = []
+    ssims: List[float] = []
+    tail_ssims: List[float] = []
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+
+    for idx in sample_idxs:
+        wb, ww, wh = w_frames[idx]
+        rb, rw, rh = r_frames[idx]
+        if ww != rw or wh != rh or len(wb) < ww * wh * 3 or len(rb) < rw * rh * 3:
+            continue
+        wa = np.frombuffer(wb[: ww * wh * 3], dtype=np.uint8).reshape(wh, ww, 3).astype(np.float32) / 255.0
+        ra = np.frombuffer(rb[: rw * rh * 3], dtype=np.uint8).reshape(rh, rw, 3).astype(np.float32) / 255.0
+        mse = float(np.mean((wa - ra) ** 2))
+        psnr = 99.0 if mse <= 1e-10 else min(99.0, 10.0 * math.log10(1.0 / mse))
+        psnrs.append(psnr)
+
+        # Luminance 8x8 block Wang-Bovik SSIM
+        wl = 0.299 * wa[..., 0] + 0.587 * wa[..., 1] + 0.114 * wa[..., 2]
+        rl = 0.299 * ra[..., 0] + 0.587 * ra[..., 1] + 0.114 * ra[..., 2]
+        bh = (wh // 8) * 8
+        bw = (ww // 8) * 8
+        if bh >= 8 and bw >= 8:
+            wb8 = wl[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+            rb8 = rl[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+            mx = wb8.mean(axis=1)
+            my = rb8.mean(axis=1)
+            vx = wb8.var(axis=1)
+            vy = rb8.var(axis=1)
+            cov = ((wb8 - mx[:, None]) * (rb8 - my[:, None])).mean(axis=1)
+            ssim_map = ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx ** 2 + my ** 2 + c1) * (vx + vy + c2))
+            f_ssim = float(np.mean(ssim_map))
+        else:
+            f_ssim = 1.0 if mse <= 1e-6 else 0.0
+        ssims.append(f_ssim)
+        if idx >= (3 * n) // 4:
+            tail_ssims.append(f_ssim)
+
+    if not ssims:
+        return (0.0, 0.0, 0.0)
+    return (
+        round(sum(psnrs) / len(psnrs), 2),
+        round(sum(ssims) / len(ssims), 4),
+        round(sum(tail_ssims) / len(tail_ssims), 4) if tail_ssims else round(ssims[-1], 4),
+    )
+
+
 def compare_video_backends_acceptance(
     shot: Shot,
     wan_baseline_video: Any,
     rwkv_candidate_video: Any,
 ) -> Dict[str, Any]:
-    """Compare RWKV-7 candidate video against Wan 2.2 baseline across handover Section 4.4 criteria."""
+    """Compare RWKV-7 candidate video against Wan 2.2 baseline across handover Section 4.4 + Structural SSIM/PSNR criteria."""
     wan_qc = evaluate_video_clip_qc(shot, wan_baseline_video, allow_static=True)
     rwkv_qc = evaluate_video_clip_qc(shot, rwkv_candidate_video, allow_static=True)
+    psnr_db, mean_ssim, tail_ssim = _compute_structural_fidelity_metrics(wan_baseline_video, rwkv_candidate_video)
 
     wan_drift = max(1e-5, wan_qc.metrics.get("chroma_drift", 0.0) + wan_qc.metrics.get("exposure_drift", 0.0))
     rwkv_drift = rwkv_qc.metrics.get("chroma_drift", 0.0) + rwkv_qc.metrics.get("exposure_drift", 0.0)
@@ -402,6 +466,7 @@ def compare_video_backends_acceptance(
     )
     luminance_ok = lum_delta <= 0.032
     sharpness_ok = detail_ratio >= 0.78
+    structure_ok = mean_ssim >= 0.58 and tail_ssim >= 0.48 and psnr_db >= 16.0
 
     reject_reasons: List[str] = list(rwkv_qc.failure_reasons)
     if not flicker_ok:
@@ -414,12 +479,27 @@ def compare_video_backends_acceptance(
         reject_reasons.append(f"exposure_darkening_or_shift(lum_delta={lum_delta:.4f})")
     if not sharpness_ok:
         reject_reasons.append(f"foreground_detail_loss(detail_ratio={detail_ratio:.3f})")
+    if not structure_ok:
+        reject_reasons.append(
+            f"structural_distortion_or_ghosting(ssim={mean_ssim:.3f},tail_ssim={tail_ssim:.3f},psnr={psnr_db:.1f}dB)"
+        )
 
     return {
         "shot_id": shot.shot_id,
-        "accepted": bool(rwkv_qc.passed and flicker_ok and motion_ok and drift_ok and luminance_ok and sharpness_ok),
+        "accepted": bool(
+            rwkv_qc.passed
+            and flicker_ok
+            and motion_ok
+            and drift_ok
+            and luminance_ok
+            and sharpness_ok
+            and structure_ok
+        ),
         "wan22_score": wan_qc.score,
         "rwkv7_score": rwkv_qc.score,
+        "psnr_db": psnr_db,
+        "mean_ssim": mean_ssim,
+        "tail_ssim": tail_ssim,
         "drift_reduction_ratio": drift_reduction_ratio,
         "motion_retention_ratio": motion_retention,
         "detail_retention_ratio": detail_ratio,
