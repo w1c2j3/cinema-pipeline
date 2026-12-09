@@ -799,7 +799,8 @@ def triton_fused_wkv7(
     """Invoke num_warps=1 BV-tiled zero-copy strided fused Triton WKV7 kernel (exact BV-tiled backward)."""
     import torch
 
-    eff_chunk_size = chunk_size if chunk_size is not None else (32 if int(r.shape[1]) >= 32 else 16)
+    seq_l = int(r.shape[1])
+    eff_chunk_size = chunk_size if chunk_size is not None else (96 if seq_l <= 96 else 64)
     fwd_k, bwd_k, _, _ = _ensure_triton_kernels()
 
     class _FusedTritonWKV7Fn(torch.autograd.Function):
@@ -844,7 +845,7 @@ def triton_fused_wkv7(
             y = torch.empty(
                 (bsz, seq_len, n_heads, head_dim),
                 device=r_c.device,
-                dtype=r_in.dtype if not need_bwd else torch.float32,
+                dtype=r_in.dtype if r_in.dtype == torch.bfloat16 or not need_bwd else torch.float32,
             )
             sf = (
                 torch.empty((bsz, n_heads, head_dim, head_dim), device=r_c.device, dtype=torch.float32)
