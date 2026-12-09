@@ -506,13 +506,17 @@ def main() -> None:
                     ctx.read_state = False
                     ctx.capture_state = True
                     ctx.capture_bridge_pairs = False
-                    student(
-                        hidden_states=pre_in,
-                        timestep=pre_t,
-                        encoder_hidden_states=emb_b,
-                        return_dict=False,
-                        **extra_kw,
-                    )
+                    student.eval()
+                    try:
+                        student(
+                            hidden_states=pre_in,
+                            timestep=pre_t,
+                            encoder_hidden_states=emb_b,
+                            return_dict=False,
+                            **extra_kw,
+                        )
+                    finally:
+                        student.train()
                 ctx.read_state = True
                 ctx.capture_state = False
             else:
@@ -531,13 +535,17 @@ def main() -> None:
                     ctx.read_state = False
                     ctx.capture_state = True
                     ctx.capture_bridge_pairs = False
-                    student(
-                        hidden_states=pre_in,
-                        timestep=pre_t,
-                        encoder_hidden_states=emb_b,
-                        return_dict=False,
-                        **extra_kw,
-                    )
+                    student.eval()
+                    try:
+                        student(
+                            hidden_states=pre_in,
+                            timestep=pre_t,
+                            encoder_hidden_states=emb_b,
+                            return_dict=False,
+                            **extra_kw,
+                        )
+                    finally:
+                        student.train()
                 lat_b = lat_b[:, :, t_mid:]
                 ff_b = lat_b[:, :, :1]
                 if cond_b is not None:

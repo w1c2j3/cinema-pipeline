@@ -473,6 +473,7 @@ def _ensure_sm120_kernels():
         H_HEADS,
         HALF_D: tl.constexpr,
         INTERLEAVED_CS: tl.constexpr,
+        CONJUGATE: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         h = pid % H_HEADS
@@ -508,10 +509,16 @@ def _ensure_sm120_kernels():
             se = tl.load(SIN_ptr + sn_base + offs_p * s_sp).to(tl.float32)
             so = se
 
-        r_out_e = re * ce - ro * se
-        r_out_o = ro * co + re * so
-        k_out_e = ke * ce - ko * se
-        k_out_o = ko * co + ke * so
+        if CONJUGATE:
+            r_out_e = re * ce + ro * so
+            r_out_o = ro * co - re * se
+            k_out_e = ke * ce + ko * so
+            k_out_o = ko * co - ke * se
+        else:
+            r_out_e = re * ce - ro * se
+            r_out_o = ro * co + re * so
+            k_out_e = ke * ce - ko * se
+            k_out_o = ko * co + ke * so
 
         tl.store(RO_ptr + o_base + offs_e, r_out_e)
         tl.store(RO_ptr + o_base + offs_o, r_out_o)
@@ -896,22 +903,18 @@ def _normalize_rope_4d(t: Any, bsz: int, seq_len: int, n_heads: int) -> Optional
     return t.expand(bsz, seq_len, n_heads, t.shape[-1])
 
 
-@_dynamo_disable
-def triton_apply_wan_rope_pair(r_bh: Any, k_bh: Any, rotary_emb: Any) -> Optional[Tuple[Any, Any]]:
-    """Single-launch fused 3D Axial RoPE for `(r_bh, k_bh)` of shape `[B, L, H, D_head]`."""
+def _extract_rope_cos_sin_4d(
+    rotary_emb: Any,
+    bsz: int,
+    seq_len: int,
+    n_heads: int,
+    head_dim: int,
+) -> Optional[Tuple[Any, Any, bool]]:
     import torch
 
-    if rotary_emb is None or not is_triton_available() or not r_bh.is_cuda:
-        return None
-    bsz, seq_len, n_heads, head_dim = r_bh.shape
     half_d = head_dim // 2
     if head_dim % 2 != 0 or (half_d & (half_d - 1)) != 0:
         return None
-
-    cos_4d = None
-    sin_4d = None
-    interleaved = False
-
     if isinstance(rotary_emb, (tuple, list)) and len(rotary_emb) == 2:
         c_raw, s_raw = rotary_emb
         if c_raw is None or s_raw is None:
@@ -921,22 +924,31 @@ def triton_apply_wan_rope_pair(r_bh: Any, k_bh: Any, rotary_emb: Any) -> Optiona
         if c4 is None or s4 is None:
             return None
         if c4.shape[-1] == head_dim and s4.shape[-1] == head_dim:
-            cos_4d, sin_4d, interleaved = c4, s4, True
-        elif c4.shape[-1] == half_d and s4.shape[-1] == half_d:
-            cos_4d, sin_4d, interleaved = c4, s4, False
-        else:
-            return None
-    elif torch.is_tensor(rotary_emb) and torch.is_complex(rotary_emb):
+            return c4, s4, True
+        if c4.shape[-1] == half_d and s4.shape[-1] == half_d:
+            return c4, s4, False
+        return None
+    if torch.is_tensor(rotary_emb) and torch.is_complex(rotary_emb):
         f4 = _normalize_rope_4d(rotary_emb, bsz, seq_len, n_heads)
         if f4 is None or f4.shape[-1] != half_d:
             return None
-        real_pair = torch.view_as_real(f4)  # [B, L, H, half_d, 2] zero-copy view!
-        cos_4d = real_pair[..., 0]
-        sin_4d = real_pair[..., 1]
-        interleaved = False
-    else:
-        return None
+        real_pair = torch.view_as_real(f4)
+        return real_pair[..., 0], real_pair[..., 1], False
+    return None
 
+
+def _launch_wan_rope_pair(
+    r_bh: Any,
+    k_bh: Any,
+    cos_4d: Any,
+    sin_4d: Any,
+    interleaved: bool,
+    conjugate: bool = False,
+) -> Tuple[Any, Any]:
+    import torch
+
+    bsz, seq_len, n_heads, head_dim = r_bh.shape
+    half_d = head_dim // 2
     _, _, k_rope, _, _ = _ensure_sm120_kernels()
     r_out = torch.empty((bsz, seq_len, n_heads, head_dim), device=r_bh.device, dtype=r_bh.dtype)
     k_out = torch.empty((bsz, seq_len, n_heads, head_dim), device=k_bh.device, dtype=k_bh.dtype)
@@ -972,9 +984,43 @@ def triton_apply_wan_rope_pair(r_bh: Any, k_bh: Any, rotary_emb: Any) -> Optiona
         n_heads,
         HALF_D=half_d,
         INTERLEAVED_CS=interleaved,
+        CONJUGATE=conjugate,
         num_warps=2 if head_dim >= 128 else 1,
     )
     return r_out, k_out
+
+
+@_dynamo_disable
+def triton_apply_wan_rope_pair(r_bh: Any, k_bh: Any, rotary_emb: Any) -> Optional[Tuple[Any, Any]]:
+    """Single-launch fused 3D Axial RoPE for `(r_bh, k_bh)` (supports BOTH inference and exact autograd backward!)."""
+    import torch
+
+    if rotary_emb is None or not is_triton_available() or not r_bh.is_cuda:
+        return None
+    bsz, seq_len, n_heads, head_dim = r_bh.shape
+    parsed = _extract_rope_cos_sin_4d(rotary_emb, bsz, seq_len, n_heads, head_dim)
+    if parsed is None:
+        return None
+    cos_4d, sin_4d, interleaved = parsed
+
+    need_grad = torch.is_grad_enabled() and (r_bh.requires_grad or k_bh.requires_grad)
+    if not need_grad:
+        return _launch_wan_rope_pair(r_bh, k_bh, cos_4d, sin_4d, interleaved, conjugate=False)
+
+    class _WanRopePairFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, r_in: torch.Tensor, k_in: torch.Tensor, c_in: torch.Tensor, s_in: torch.Tensor):
+            ctx.save_for_backward(c_in, s_in)
+            ctx.interleaved = interleaved
+            return _launch_wan_rope_pair(r_in, k_in, c_in, s_in, interleaved, conjugate=False)
+
+        @staticmethod
+        def backward(ctx, dr_out: torch.Tensor, dk_out: torch.Tensor):
+            c_in, s_in = ctx.saved_tensors
+            dr_in, dk_in = _launch_wan_rope_pair(dr_out, dk_out, c_in, s_in, ctx.interleaved, conjugate=True)
+            return dr_in, dk_in, None, None
+
+    return _WanRopePairFn.apply(r_bh, k_bh, cos_4d.detach(), sin_4d.detach())
 
 
 @_dynamo_disable

@@ -698,9 +698,14 @@ def build_spatiotemporal_rwkv7_block(
             r_h_unrot = r_norm.view(bsz, seq_len, self.num_heads, self.head_dim)
             k_h_unrot = k_norm.view(bsz, seq_len, self.num_heads, self.head_dim)
             if self.config.preserve_3d_rope and rotary_emb is not None:
+                use_triton_rope = (
+                    hidden_states.is_cuda
+                    and self.config.kernel_backend in (KernelBackend.AUTO, KernelBackend.TRITON)
+                    and is_triton_available()
+                )
                 rope_pair = (
                     triton_apply_wan_rope_pair(r_h_unrot, k_h_unrot, rotary_emb)
-                    if use_param_triton
+                    if use_triton_rope
                     else None
                 )
                 if rope_pair is not None:

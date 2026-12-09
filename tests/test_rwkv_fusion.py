@@ -759,6 +759,28 @@ class RWKVFusionTestSuite(unittest.TestCase):
                     self.assertLess((y_fast_1.float() - y_ref_1.float()).abs().mean().item(), 5e-3)
                     self.assertLess((y_fast_2.float() - y_ref_2.float()).abs().mean().item(), 5e-3)
 
+            # Verify exact analytical backward of triton_apply_wan_rope_pair against PyTorch autograd
+            from models.rwkv_video.spatiotemporal_rwkv7 import _apply_wan_rotary_emb
+            from models.rwkv_video.triton_sm120_fusion import triton_apply_wan_rope_pair
+
+            rq1 = torch.randn(1, 32, 2, 128, device=device, dtype=torch.float32, requires_grad=True)
+            kq1 = torch.randn(1, 32, 2, 128, device=device, dtype=torch.float32, requires_grad=True)
+            ang_q = torch.randn(1, 32, 1, 64, device=device, dtype=torch.float32)
+            rot_q = (torch.cos(ang_q).repeat_interleave(2, dim=-1), torch.sin(ang_q).repeat_interleave(2, dim=-1))
+            ro_t, ko_t = triton_apply_wan_rope_pair(rq1, kq1, rot_q)
+            grad_up_r = torch.randn_like(ro_t)
+            grad_up_k = torch.randn_like(ko_t)
+            ((ro_t * grad_up_r).sum() + (ko_t * grad_up_k).sum()).backward()
+
+            rq2 = rq1.detach().clone().requires_grad_(True)
+            kq2 = kq1.detach().clone().requires_grad_(True)
+            ro_p = _apply_wan_rotary_emb(rq2, rot_q)
+            ko_p = _apply_wan_rotary_emb(kq2, rot_q)
+            ((ro_p * grad_up_r).sum() + (ko_p * grad_up_k).sum()).backward()
+            self.assertLess((ro_t - ro_p).abs().max().item(), 1e-5)
+            self.assertLess((rq1.grad - rq2.grad).abs().max().item(), 1e-5)
+            self.assertLess((kq1.grad - kq2.grad).abs().max().item(), 1e-5)
+
         with tempfile.TemporaryDirectory() as tmp_p2:
             m_hyb = _DummyWanTransformer(in_ch=36, dim=64, heads=2, depth=4).to(device)
             cfg_hyb = RWKVVideoConfig(fusion_mode=FusionMode.HYBRID_3_1, use_progressive_bridge=True, bridge_alpha=1.0, head_dim=32)
