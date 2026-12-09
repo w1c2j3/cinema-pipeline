@@ -131,11 +131,10 @@ def _ensure_triton_kernels():
     ):
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
-        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = gv * BV + tl.arange(0, BV)
+        offs_i = pid_v * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         if HAS_S0:
@@ -236,11 +235,10 @@ def _ensure_triton_kernels():
         """Fused Bidirectional Spatial WKV7: loads scalar mix_raw on GPU (zero .item() host sync)."""
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
-        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = gv * BV + tl.arange(0, BV)
+        offs_i = pid_v * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         kk_param = tl.load(KK_ptr + h * N + offs_j).to(tl.float32)
@@ -370,11 +368,10 @@ def _ensure_triton_kernels():
         """Fused Causal Temporal WKV7: loads scalar res_scale on GPU (zero .item() host sync)."""
         pid_bh = tl.program_id(0).to(tl.int64)
         pid_v = tl.program_id(1).to(tl.int64)
-        gv = pid_v + VTILE_OFFSET
         b = pid_bh // H
         h = pid_bh % H
 
-        offs_i = gv * BV + tl.arange(0, BV)
+        offs_i = pid_v * BV + tl.arange(0, BV)
         offs_j = tl.arange(0, N)
 
         if HAS_S0:
