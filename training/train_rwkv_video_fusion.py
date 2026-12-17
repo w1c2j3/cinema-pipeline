@@ -140,12 +140,41 @@ def sync_and_offload_gpu_grads(
 
     for idx_p, p in enumerate(trainable_params):
         if param_owners[idx_p] == rank and p.grad is not None:
-            g_cpu = p.grad.to(device="cpu", dtype=torch.float32)
+            target_dev = master_map[idx_p].device
+            g_master = p.grad.to(device=target_dev, dtype=torch.float32)
             if master_map[idx_p].grad is None:
-                master_map[idx_p].grad = g_cpu
+                master_map[idx_p].grad = g_master
             else:
-                master_map[idx_p].grad.add_(g_cpu)
+                master_map[idx_p].grad.add_(g_master)
         p.grad = None
+
+
+def resolve_zero1_master_device(
+    zero1_device: str,
+    *,
+    world_size: int,
+    gpu_device: Any,
+    host_ram_gb: Optional[float] = None,
+) -> Any:
+    """Resolve where ZeRO-1 FP32 master weights & AdamW states live.
+
+    On high-VRAM / low-RAM multi-GCD servers (e.g. 8x64GB MI250 with 62GB host RAM),
+    offloading 85GB of FP32 AdamW states to CPU triggers Linux OOM-killer, whereas
+    sharding across >=4 GPUs uses only ~10GB per GCD in HBM2e.
+    """
+    mode = (zero1_device or "auto").strip().lower()
+    if mode == "gpu":
+        return gpu_device
+    if mode == "cpu":
+        return "cpu"
+    if host_ram_gb is None:
+        try:
+            host_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / float(1024**3)
+        except Exception:
+            host_ram_gb = 256.0
+    if int(world_size) >= 4 and float(host_ram_gb) < 128.0:
+        return gpu_device
+    return "cpu"
 
 
 def compute_layer_alignment_loss(student_h: Any, teacher_h: Any, cosine_weight: float = 0.25) -> Any:
@@ -412,6 +441,13 @@ def main() -> None:
     parser.add_argument("--cosine-weight", type=float, default=0.25)
     parser.add_argument("--unfreeze-all", action="store_true", help="Unfreeze non-RWKV weights during Stage 2")
     parser.add_argument("--grad-checkpoint", action="store_true", help="Enable gradient checkpointing in Stage 2")
+    parser.add_argument(
+        "--zero1-device",
+        default="auto",
+        choices=["auto", "cpu", "gpu"],
+        help="Where to store ZeRO-1 FP32 master weights & AdamW states (auto picks gpu on >=4 GPUs with <128GB RAM)",
+    )
+    parser.add_argument("--log-every", type=int, default=5, help="Print training progress every N steps on rank 0")
     parser.add_argument("--init-from-config", action="store_true")
     args = parser.parse_args()
 
@@ -462,13 +498,30 @@ def main() -> None:
     dataset = StreamingLatentShardDataset(shard_rows, max_cache_items=args.max_ram_cache)
 
     model_id = str(Path(args.model_id).expanduser())
-    base_transformer, pipe_meta = load_wan22_single_expert(
-        model_id=model_id,
-        target_expert=args.target_expert,
-        device=device,
-        dtype=dtype,
-        init_from_config=args.init_from_config,
-    )
+    # Stagger heavy checkpoint loading across ranks to avoid Nx host RAM spikes on low-RAM multi-GCD nodes.
+    base_transformer = None
+    pipe_meta: Dict[str, Any] = {}
+    if world_size > 1 and dist.is_initialized():
+        for load_r in range(world_size):
+            if rank == load_r:
+                base_transformer, pipe_meta = load_wan22_single_expert(
+                    model_id=model_id,
+                    target_expert=args.target_expert,
+                    device=device,
+                    dtype=dtype,
+                    init_from_config=args.init_from_config,
+                )
+                gc.collect()
+            dist.barrier()
+    else:
+        base_transformer, pipe_meta = load_wan22_single_expert(
+            model_id=model_id,
+            target_expert=args.target_expert,
+            device=device,
+            dtype=dtype,
+            init_from_config=args.init_from_config,
+        )
+    assert base_transformer is not None
     has_dual_moe = bool(pipe_meta["has_dual_moe"])
     expand_timesteps = bool(pipe_meta["expand_timesteps"])
     eff_boundary = float(args.moe_boundary) if args.moe_boundary > 0.0 else float(pipe_meta["boundary_ratio"])
@@ -511,13 +564,27 @@ def main() -> None:
     preloaded_layers: set[int] = set()
     if args.resume_rwkv_checkpoint.strip():
         res_ckpt = Path(args.resume_rwkv_checkpoint).expanduser()
-        resume_report = load_fused_rwkv_weights(
-            student,
-            res_ckpt,
-            strict=False,
-            target_expert=args.target_expert,
-            require_non_empty=True,
-        )
+        resume_report: Dict[str, Any] = {}
+        if world_size > 1 and dist.is_initialized():
+            for load_r in range(world_size):
+                if rank == load_r:
+                    resume_report = load_fused_rwkv_weights(
+                        student,
+                        res_ckpt,
+                        strict=False,
+                        target_expert=args.target_expert,
+                        require_non_empty=True,
+                    )
+                    gc.collect()
+                dist.barrier()
+        else:
+            resume_report = load_fused_rwkv_weights(
+                student,
+                res_ckpt,
+                strict=False,
+                target_expert=args.target_expert,
+                require_non_empty=True,
+            )
         preloaded_layers = set(resume_report.get("loaded_rwkv_layers") or [])
         if rank == 0 and resume_report.get("warnings"):
             for w_msg in resume_report["warnings"]:
@@ -633,6 +700,18 @@ def main() -> None:
         param_owners[idx_p] = best_r
         rank_loads[best_r] += int(p.numel())
 
+    zero1_dev = resolve_zero1_master_device(
+        args.zero1_device,
+        world_size=world_size,
+        gpu_device=device,
+    )
+    if rank == 0:
+        print(
+            f"[TRAIN] stage={args.stage} expert={args.target_expert} mode={args.fusion_mode} "
+            f"world_size={world_size} zero1_device={zero1_dev} steps={args.steps}",
+            flush=True,
+        )
+
     master_map: Dict[int, Any] = {}
     master_param_groups: List[Dict[str, Any]] = []
     base_lrs: List[float] = []
@@ -641,7 +720,7 @@ def main() -> None:
         for p in g["params"]:
             idx_p = param_to_idx[id(p)]
             if param_owners[idx_p] == rank:
-                m_p = torch.nn.Parameter(p.detach().to(device="cpu", dtype=torch.float32))
+                m_p = torch.nn.Parameter(p.detach().to(device=zero1_dev, dtype=torch.float32))
                 master_map[idx_p] = m_p
                 owned_masters.append(m_p)
         if owned_masters:
@@ -650,7 +729,7 @@ def main() -> None:
             )
             base_lrs.append(float(g["lr"]))
     if not master_param_groups:
-        dummy_p = torch.nn.Parameter(torch.zeros(1, device="cpu", dtype=torch.float32))
+        dummy_p = torch.nn.Parameter(torch.zeros(1, device=zero1_dev, dtype=torch.float32))
         master_param_groups = [{"params": [dummy_p], "lr": float(args.lr), "weight_decay": 0.0}]
         base_lrs = [float(args.lr)]
     torch.set_num_threads(max(4, (os.cpu_count() or 16) // max(1, world_size * 2)))
@@ -1114,6 +1193,14 @@ def main() -> None:
                 for idx_p, p in enumerate(trainable_params):
                     dist.broadcast(p.data, src=param_owners[idx_p])
         losses.append(step_loss_val)
+        if rank == 0 and args.log_every > 0 and ((step + 1) % args.log_every == 0 or step == 0 or (step + 1) == args.steps):
+            elapsed_now = time.perf_counter() - t0
+            vram_gb = torch.cuda.max_memory_allocated(device) / float(1024**3)
+            print(
+                f"[STEP {step + 1}/{args.steps}] loss={step_loss_val:.6f} "
+                f"grad_norm={total_norm:.3f} elapsed={elapsed_now:.1f}s peak_vram={vram_gb:.2f}GiB",
+                flush=True,
+            )
 
     torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - t0

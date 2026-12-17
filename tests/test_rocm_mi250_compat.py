@@ -76,6 +76,27 @@ class RocmMi250CompatTests(unittest.TestCase):
         self.assertEqual(seen_envs[1].get("NCCL_P2P_DISABLE"), "1")
         self.assertEqual(seen_envs[1].get("HSA_FORCE_FINE_GRAIN_PCIE"), "1")
 
+    def test_zero1_master_device_auto_picks_gpu_on_low_ram_mi250(self) -> None:
+        from training.train_rwkv_video_fusion import resolve_zero1_master_device
+
+        gpu = torch.device("cuda:0")
+        self.assertEqual(
+            resolve_zero1_master_device("auto", world_size=8, gpu_device=gpu, host_ram_gb=62.0),
+            gpu,
+        )
+        self.assertEqual(
+            resolve_zero1_master_device("auto", world_size=2, gpu_device=gpu, host_ram_gb=256.0),
+            "cpu",
+        )
+        self.assertEqual(
+            resolve_zero1_master_device("gpu", world_size=2, gpu_device=gpu, host_ram_gb=256.0),
+            gpu,
+        )
+        self.assertEqual(
+            resolve_zero1_master_device("cpu", world_size=8, gpu_device=gpu, host_ram_gb=62.0),
+            "cpu",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
