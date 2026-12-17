@@ -140,11 +140,34 @@ def master_project_video(
     project_dir: Path | str,
     stage: RenderStage = RenderStage.FINAL,
     execute_ffmpeg: bool = True,
+    allow_failed_qc: bool = False,
+    raise_on_failure: bool = False,
 ) -> PostManifest:
-    """Generate SRT subtitles, FFmpeg LUT+loudnorm mastering script, and render MP4 if FFmpeg exists."""
+    """Generate SRT subtitles, FFmpeg LUT+loudnorm mastering script, and render MP4 if FFmpeg exists.
+
+    For `RenderStage.FINAL`, refuses to produce a production master when any shot failed QC
+    unless `allow_failed_qc=True`, in which case it writes a separate `review_preview` output.
+    """
     proj_root = Path(project_dir)
     post_dir = proj_root / "post"
     post_dir.mkdir(parents=True, exist_ok=True)
+
+    result_by_id = {r.shot_id: r for r in run_summary.results}
+    failed_shots = [
+        s.shot_id
+        for s in storyboard.shots
+        if (
+            s.shot_id not in result_by_id
+            or not result_by_id[s.shot_id].qc_report.passed
+            or result_by_id[s.shot_id].needs_human_review
+        )
+    ]
+    if stage == RenderStage.FINAL and failed_shots and not allow_failed_qc and execute_ffmpeg:
+        raise ValueError(
+            f"Refusing to master FINAL video with QC-failed or unverified shots: {failed_shots}. "
+            "Pass allow_failed_qc=True to export a separate review preview."
+        )
+    is_review_preview = bool(stage == RenderStage.FINAL and failed_shots)
 
     style = storyboard.asset_registry.styles[storyboard.project_meta.style_asset_id]
     lut_path = Path(style.lut_path)
@@ -158,7 +181,6 @@ def master_project_video(
     has_sub_filter, has_nvenc = _probe_ffmpeg_features(ffmpeg_bin)
     vcodec = "h264_nvenc" if has_nvenc else "libx264"
 
-    result_by_id = {r.shot_id: r for r in run_summary.results}
     shot_artifacts: List[str] = []
     w = storyboard.project_meta.width
     h = storyboard.project_meta.height
@@ -180,7 +202,7 @@ def master_project_video(
         if is_video:
             ffmpeg_inputs.append(f"-i {shlex.quote(str(art))}")
         else:
-            ffmpeg_inputs.append(f"-loop 1 -t {dur_s:.3f} -i {shlex.quote(str(art))}")
+            ffmpeg_inputs.append(f"-loop 1 -t {dur_s + 0.500:.3f} -i {shlex.quote(str(art))}")
         lbl = f"v{input_idx}"
         if is_video:
             cadence_filter = (
@@ -188,26 +210,34 @@ def master_project_video(
                 if (style.anime_cadence == "on_twos_strict" and stage == RenderStage.FINAL)
                 else f"fps={fps}"
             )
+            # Convert to project FPS FIRST, pad tail clone, then trim by EXACT `shot.frame_count`
+            # so 16fps -> 24fps conversion never accumulates frame/ms drift across shots.
             shot_v_chains.append(
                 f"[{input_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-                f"tpad=stop_mode=clone:stop_duration=1.500,trim=duration={dur_s:.3f},setpts=PTS-STARTPTS,"
-                f"{cadence_filter},format=yuv420p[{lbl}]"
+                f"{cadence_filter},tpad=stop_mode=clone:stop_duration=2.000,"
+                f"trim=end_frame={shot.frame_count},setpts=PTS-STARTPTS,format=yuv420p[{lbl}]"
             )
         else:
             shot_v_chains.append(
                 f"[{input_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p[{lbl}]"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},"
+                f"trim=end_frame={shot.frame_count},setpts=PTS-STARTPTS,format=yuv420p[{lbl}]"
             )
         shot_v_labels.append(f"[{lbl}]")
         input_idx += 1
 
     concat_filter = (
         ";".join(shot_v_chains)
-        + f";{''.join(shot_v_labels)}concat=n={len(shot_v_labels)}:v=1:a=0[vcat]"
+        + f";{''.join(shot_v_labels)}concat=n={len(shot_v_labels)}:v=1:a=0,setpts=N/({fps}*TB)[vcat]"
     )
     lut_spec = shlex.quote(str(lut_path.resolve()))
-    if has_sub_filter:
+    has_nonempty_srt = bool(
+        srt_path.exists()
+        and srt_path.stat().st_size > 0
+        and srt_path.read_text(encoding="utf-8").strip()
+    )
+    if has_sub_filter and has_nonempty_srt:
         srt_esc = str(srt_path.resolve()).replace(":", "\\:")
         video_chain = f"{concat_filter};[vcat]lut3d=file={lut_spec},subtitles={shlex.quote(srt_esc)}[vout]"
     else:
@@ -223,21 +253,43 @@ def master_project_video(
             audio_filters.append(f"[{input_idx}:a]adelay={cue.start_ms}|{cue.start_ms}[{lbl}]")
             mix_labels.append(f"[{lbl}]")
             input_idx += 1
+        else:
+            print(f"[WARN] Missing dialogue WAV for cue '{cue.cue_id}': {wav}")
 
     for bgm in storyboard.audio_timeline.bgm_cues:
         asset = storyboard.asset_registry.audio.get(bgm.asset_id)
         if asset and Path(asset.path).exists():
             ffmpeg_inputs.append(f"-stream_loop -1 -i {shlex.quote(str(Path(asset.path).resolve()))}")
             lbl = f"b{input_idx}"
-            dur_s = storyboard.audio_timeline.total_duration_ms / 1000.0
+            bgm_dur_s = max(0.001, (bgm.end_ms - bgm.start_ms) / 1000.0)
+            delay_part = f",adelay={bgm.start_ms}|{bgm.start_ms}" if bgm.start_ms > 0 else ""
             audio_filters.append(
-                f"[{input_idx}:a]atrim=0:{dur_s:.3f},volume={bgm.gain_db}dB[{lbl}]"
+                f"[{input_idx}:a]atrim=0:{bgm_dur_s:.3f},asetpts=PTS-STARTPTS,"
+                f"volume={bgm.gain_db}dB{delay_part}[{lbl}]"
             )
             mix_labels.append(f"[{lbl}]")
             input_idx += 1
+        else:
+            print(f"[WARN] Missing BGM audio file for cue '{bgm.cue_id}' (asset_id='{bgm.asset_id}')")
+
+    for sfx in storyboard.audio_timeline.sfx_cues:
+        asset = storyboard.asset_registry.audio.get(sfx.asset_id)
+        if asset and Path(asset.path).exists():
+            ffmpeg_inputs.append(f"-i {shlex.quote(str(Path(asset.path).resolve()))}")
+            lbl = f"s{input_idx}"
+            sfx_dur_s = max(0.001, (sfx.end_ms - sfx.start_ms) / 1000.0)
+            delay_part = f",adelay={sfx.start_ms}|{sfx.start_ms}" if sfx.start_ms > 0 else ""
+            audio_filters.append(
+                f"[{input_idx}:a]atrim=0:{sfx_dur_s:.3f},asetpts=PTS-STARTPTS,"
+                f"volume={sfx.gain_db}dB{delay_part}[{lbl}]"
+            )
+            mix_labels.append(f"[{lbl}]")
+            input_idx += 1
+        else:
+            print(f"[WARN] Missing SFX audio file for cue '{sfx.cue_id}' (asset_id='{sfx.asset_id}')")
 
     sub_input_idx: Optional[int] = None
-    if not has_sub_filter and srt_path.exists() and srt_path.stat().st_size > 0:
+    if not has_sub_filter and has_nonempty_srt:
         ffmpeg_inputs.append(f"-i {shlex.quote(str(srt_path.resolve()))}")
         sub_input_idx = input_idx
         input_idx += 1
@@ -257,7 +309,10 @@ def master_project_video(
         map_args += f" -map {sub_input_idx}:0 -c:s mov_text"
 
     project_slug = storyboard.project_meta.project_id.replace("/", "_")
-    output_video = post_dir / f"{project_slug}_{stage.value}.mp4"
+    if is_review_preview:
+        output_video = post_dir / f"{project_slug}_{stage.value}_review_preview.mp4"
+    else:
+        output_video = post_dir / f"{project_slug}_{stage.value}.mp4"
     script_path = post_dir / f"render_master_{stage.value}.sh"
     # Also maintain default render_master.sh alias
     alias_script = post_dir / "render_master.sh"
@@ -287,11 +342,26 @@ def master_project_video(
     alias_script.write_text(script_text, encoding="utf-8")
     alias_script.chmod(0o755)
 
-    status = "script_ready_ffmpeg_not_installed"
+    expected_total_frames = sum(s.frame_count for s in storyboard.shots)
+    status = "script_ready_ffmpeg_not_installed" if execute_ffmpeg else "script_only"
     if ffmpeg_bin and execute_ffmpeg:
         proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True)
         if proc.returncode == 0 and output_video.exists() and output_video.stat().st_size > 0:
-            status = "mastered_mp4"
+            from qc_and_post.media_probe import probe_media_file
+
+            out_probe = probe_media_file(output_video, is_video=True, ffmpeg_bin=ffmpeg_bin)
+            if not out_probe.is_valid:
+                status = f"ffmpeg_output_unreadable:{out_probe.status}:{out_probe.error or ''}"
+            elif (
+                out_probe.frame_count is not None
+                and out_probe.frame_count != expected_total_frames
+            ):
+                status = (
+                    f"ffmpeg_frame_count_mismatch:"
+                    f"actual={out_probe.frame_count},expected={expected_total_frames}"
+                )
+            else:
+                status = "review_preview_mp4" if is_review_preview else "mastered_mp4"
         else:
             status = f"ffmpeg_failed:{proc.returncode}:{proc.stderr[-300:]}"
 
@@ -314,4 +384,8 @@ def master_project_video(
         manifest.model_dump_json(indent=2), encoding="utf-8"
     )
     (post_dir / "post_manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    if execute_ffmpeg and raise_on_failure and status not in ("mastered_mp4", "review_preview_mp4"):
+        raise RuntimeError(
+            f"FFmpeg mastering failed for {storyboard.project_meta.project_id}: {status}"
+        )
     return manifest

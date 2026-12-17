@@ -28,7 +28,11 @@ from models.rwkv_video.wan_surgery import (
 )
 from models.rwkv_video.wkv7_ops import detect_available_wkv7_kernel
 from training.encode_rwkv_latents import encode_video_i2v_latents, encode_wan_t5_prompt
-from workers.model_loader import detect_wan_native_fps, load_wan22_i2v_pipeline
+from workers.model_loader import (
+    detect_wan_native_fps,
+    load_wan22_i2v_pipeline,
+    place_wan22_pipeline_on_device,
+)
 from workers.video_backends.base import (
     VideoBackendConfig,
     VideoGenRequest,
@@ -181,30 +185,35 @@ class RWKVVideoBackend:
             fused_experts.append("transformer_2")
 
         if self.config.rwkv_checkpoint:
+            strict_inf = bool(not fuse_cfg.warm_start_from_wan)
             if "transformer" in ckpt_experts and "transformer_2" in ckpt_experts and transformer_2 is not None:
                 self.ckpt_report = load_fused_rwkv_weights(
                     self.pipe.transformer,
                     self.config.rwkv_checkpoint,
-                    strict=False,
+                    strict=strict_inf,
                     transformer_2=transformer_2,
+                    require_non_empty=True,
                 )
             elif "transformer_2" in ckpt_experts and transformer_2 is not None:
                 self.ckpt_report = load_fused_rwkv_weights(
                     transformer_2,
                     self.config.rwkv_checkpoint,
-                    strict=False,
+                    strict=strict_inf,
                     target_expert="transformer_2",
+                    require_non_empty=True,
                 )
             else:
                 self.ckpt_report = load_fused_rwkv_weights(
                     self.pipe.transformer,
                     self.config.rwkv_checkpoint,
-                    strict=False,
+                    strict=strict_inf,
                     target_expert="transformer",
+                    require_non_empty=True,
                 )
 
         gc.collect()
-        self.pipe = self.pipe.to(device)
+        placement_mode = place_wan22_pipeline_on_device(self.pipe, device)
+        self._cpu_offload_active = placement_mode.startswith("model_cpu_offload")
         transformer_2 = getattr(self.pipe, "transformer_2", None)
 
         self.pipe.transformer.eval()
@@ -232,6 +241,7 @@ class RWKVVideoBackend:
             "pruned_attention_layers": pruned_attn_layers,
             "pruned_attention_params": pruned_attn_params,
             "compile_enabled": bool(self.config.compile_model),
+            "placement_mode": placement_mode,
             "fusion_summary": self.fusion_summary.to_dict() if self.fusion_summary else None,
             "fusion_summary_2": self.fusion_summary_2.to_dict() if self.fusion_summary_2 else None,
             "checkpoint_loaded": self.ckpt_report,
@@ -305,7 +315,21 @@ class RWKVVideoBackend:
                     if latents_std is not None
                     else None
                 )
-                lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
+                vae_was_cpu = False
+                try:
+                    vae_dev = next(vae.parameters()).device
+                    if vae_dev != self.device:
+                        vae.to(self.device)
+                        vae_was_cpu = True
+                except StopIteration:
+                    pass
+                try:
+                    lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
+                finally:
+                    if vae_was_cpu and getattr(self, "_cpu_offload_active", False):
+                        vae.to("cpu")
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                 lat = lat.to(dtype=self.dtype)
                 cond_lat = cond_lat.to(dtype=self.dtype)
                 first_lat = first_lat.to(dtype=self.dtype)
@@ -420,6 +444,9 @@ class RWKVVideoBackend:
         state_pass_calls = 0
         state_errors: List[str] = []
 
+        import numpy as np
+
+        used_input_state = bool(want_state and req.prev_state is not None)
         while collected < req.target_frames:
             remaining = req.target_frames - collected
             raw_need = remaining if seg_idx == 0 else (remaining + 1)
@@ -440,14 +467,26 @@ class RWKVVideoBackend:
 
             seg_arr = _to_uint8_frames(vid_out)
             net_seg = seg_arr[1:] if (seg_idx > 0 and seg_arr.shape[0] > 1) else seg_arr
-            will_continue = (collected + int(net_seg.shape[0])) < req.target_frames
+            # Trim to the exact retained frames BEFORE extracting state so next_state
+            # never comes from discarded future frames beyond `req.target_frames`.
+            kept_seg = net_seg[:remaining]
+            chunks.append(kept_seg)
+            collected += int(kept_seg.shape[0])
+            will_continue = collected < req.target_frames
 
-            if want_state:
-                # Sliding 1-window causal state horizon: reset before extracting the latest 17 clean frames
-                # (`4*4 + 1` = 5 latent frames) so state norms remain strictly stationary across 4..100 segments!
+            if want_state and collected > 0:
+                # Sliding 1-window causal state horizon built strictly from the latest
+                # actually-retained frames (pulling from prior chunks if final chunk < 17 frames).
                 self.reset_state()
-                tail_start = max(0, int(seg_arr.shape[0]) - state_tail_frames)
-                state_frames = seg_arr[tail_start:]
+                tail_needed = state_tail_frames
+                tail_parts = []
+                for ch in reversed(chunks):
+                    if tail_needed <= 0:
+                        break
+                    take = ch[-tail_needed:]
+                    tail_parts.append(take)
+                    tail_needed -= int(take.shape[0])
+                state_frames = np.concatenate(list(reversed(tail_parts)), axis=0)
                 state_pass_calls += 1
                 ok, err = self._extract_clean_state(state_frames, req.prompt)
                 if ok:
@@ -455,21 +494,24 @@ class RWKVVideoBackend:
                 elif err:
                     state_errors.append(err)
 
-            chunks.append(net_seg)
-            collected += int(net_seg.shape[0])
             if will_continue:
-                curr_img = Image.fromarray(seg_arr[-1])
+                curr_img = Image.fromarray(kept_seg[-1])
             seg_idx += 1
-
-        import numpy as np
 
         full_arr = np.concatenate(chunks, axis=0)[: req.target_frames]
         nf, last_frame_pil = _write_mp4_clip(full_arr, req.out_path, self.native_fps, req.target_frames)
+        if nf != req.target_frames:
+            raise RuntimeError(
+                f"RWKVVideoBackend generated {nf} frames for {req.shot_id}, expected {req.target_frames}"
+            )
 
-        actually_used_state = bool(want_state and state_pass_calls > 0 and state_ok_count == state_pass_calls and not state_errors)
+        extracted_next_state = bool(
+            want_state and state_pass_calls > 0 and state_ok_count == state_pass_calls and not state_errors
+        )
+        actually_used_state = bool(used_input_state or (seg_idx > 1 and extracted_next_state))
         offload_cpu = bool(self.rwkv_config.offload_state_to_cpu)
         next_state: Optional[Any] = None
-        if actually_used_state:
+        if extracted_next_state:
             if self.context_1 is not None and self.context_2 is not None:
                 next_state = {
                     "primary": self.context_1.state_bank.detach_clone(offload_cpu=offload_cpu),
@@ -486,7 +528,9 @@ class RWKVVideoBackend:
 
         meta: Dict[str, Any] = {
             "fusion_mode": self.rwkv_config.fusion_mode.value,
-            "clean_t0_state_extraction": actually_used_state,
+            "clean_t0_state_extraction": extracted_next_state,
+            "extracted_next_state": extracted_next_state,
+            "used_input_state": used_input_state,
             "segment_overlap_frames": 1 if seg_idx > 1 else 0,
             "state_pass_scale": self.rwkv_config.state_pass_scale,
             "state_vram_mb": round(state_mb, 2),

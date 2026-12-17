@@ -176,9 +176,22 @@ def _build_progressive_bridge(
             need_teacher = (a < 1.0) or self._context.capture_bridge_pairs
             need_student = (a > 0.0) or self._context.capture_bridge_pairs or grad_on
 
+            from contextlib import nullcontext
+
             teacher_out = None
             if need_teacher:
-                with torch.no_grad():
+                # Preserve input gradients flowing through the frozen teacher branch during
+                # progressive blending (0 < alpha < 1) while keeping teacher parameters frozen.
+                blend_needs_input_grad = bool(
+                    torch.is_grad_enabled()
+                    and hidden_states.requires_grad
+                    and (
+                        (0.0 < a < 1.0)
+                        or (a <= 0.0 and grad_on and not self._context.capture_bridge_pairs)
+                    )
+                )
+                teacher_ctx = nullcontext() if blend_needs_input_grad else torch.no_grad()
+                with teacher_ctx:
                     teacher_out = self.teacher_attn(
                         hidden_states,
                         encoder_hidden_states=encoder_hidden_states,
@@ -200,7 +213,7 @@ def _build_progressive_bridge(
                 )
 
             if self._context.capture_bridge_pairs and student_out is not None and teacher_out is not None:
-                self._context.bridge_captures[self.layer_idx] = (student_out, teacher_out)
+                self._context.bridge_captures[self.layer_idx] = (student_out, teacher_out.detach())
 
             if a <= 0.0:
                 assert teacher_out is not None
@@ -328,7 +341,23 @@ def _install_transformer_hooks(transformer: Any, context: RWKVForwardContext) ->
             hs = args[0] if args else kwargs.get("hidden_states")
             ts = args[1] if len(args) > 1 else kwargs.get("timestep")
             if ts is not None and hasattr(ts, "float"):
-                active_ctx.current_sigma = (ts.detach().float().mean() / 1000.0).clamp(0.0, 1.0)
+                import torch
+
+                t_f = ts.detach().float()
+                if t_f.ndim == 0:
+                    active_ctx.current_sigma = (t_f / 1000.0).clamp(0.0, 1.0)
+                elif t_f.ndim == 1:
+                    active_ctx.current_sigma = (t_f / 1000.0).clamp(0.0, 1.0)
+                else:
+                    # Token-expanded TI2V timesteps [B, L]: average only active denoising tokens (t > 0)
+                    # per sample so fixed frame-0 anchor tokens (t = 0) never bias the noise gate.
+                    t_flat = t_f.reshape(t_f.shape[0], -1)
+                    pos_mask = (t_flat > 0.0).float()
+                    pos_cnt = pos_mask.sum(dim=1)
+                    mean_pos = (t_flat * pos_mask).sum(dim=1) / pos_cnt.clamp(min=1.0)
+                    mean_all = t_flat.mean(dim=1)
+                    per_sample_t = torch.where(pos_cnt > 0.0, mean_pos, mean_all)
+                    active_ctx.current_sigma = (per_sample_t / 1000.0).clamp(0.0, 1.0)
             else:
                 active_ctx.current_sigma = None
             if hasattr(hs, "ndim") and hs.ndim == 5:
@@ -529,16 +558,58 @@ def inspect_fusion_summary(
     )
 
 
-def extract_fused_rwkv_state_dict(transformer: Any, prefix: str = "") -> Dict[str, Any]:
-    """Extract ONLY the fused RWKV-7 parameters (works transparently for both bridged & pruned models)."""
+_RWKV_SIGNATURE_SUBKEYS = (
+    "rkvg_proj.",
+    "o_proj.",
+    "w0_tmp",
+    "w0_sp",
+    "r_k_tmp",
+    "r_k_sp",
+    "token_shift_3d",
+    "ln_x.",
+)
+
+
+def _is_rwkv_attn_subkey(subkey: str) -> bool:
+    return any(tok in subkey for tok in _RWKV_SIGNATURE_SUBKEYS)
+
+
+def extract_fused_rwkv_state_dict(
+    transformer: Any,
+    prefix: str = "",
+    *,
+    include_all_trainable: bool = False,
+) -> Dict[str, Any]:
+    """Extract fused RWKV-7 parameters plus any persisted or currently-trainable backbone parameters."""
     blocks = getattr(transformer, "blocks", [])
     delta: Dict[str, Any] = {}
     pre = f"{prefix}." if prefix else ""
+    rwkv_block_indices: set[int] = set()
     for idx, block in enumerate(blocks):
         rmod = _get_rwkv_submodule(getattr(block, "attn1", None))
         if rmod is not None:
+            rwkv_block_indices.add(idx)
             for name, tensor in rmod.state_dict().items():
                 delta[f"{pre}blocks.{idx}.attn1.{name}"] = tensor.detach().cpu()
+
+    # Preserve any extra non-RWKV backbone parameters previously loaded from a full-finetuned
+    # checkpoint even when the current run freezes the backbone (`include_all_trainable=False`).
+    preserved_extra: set[str] = set(getattr(transformer, "_rwkv_loaded_extra_param_names", set()) or set())
+    if include_all_trainable or preserved_extra:
+        for pname, param in transformer.named_parameters():
+            if ".teacher_attn." in pname or pname.startswith("teacher_attn."):
+                continue
+            parts = pname.split(".", 3)
+            if (
+                len(parts) >= 4
+                and parts[0] == "blocks"
+                and parts[1].isdigit()
+                and int(parts[1]) in rwkv_block_indices
+                and parts[2] == "attn1"
+            ):
+                continue
+            if (include_all_trainable and param.requires_grad) or (pname in preserved_extra):
+                delta[f"{pre}{pname}"] = param.detach().cpu()
     return delta
 
 
@@ -577,11 +648,14 @@ def inspect_checkpoint_layer_indices(checkpoint_path: Path | str, target_expert:
             else:
                 continue
         parts = sub_k.split(".", 3)
-        if len(parts) >= 3 and parts[0] == "blocks" and parts[2] == "attn1":
-            try:
-                indices.add(int(parts[1]))
-            except ValueError:
-                pass
+        if (
+            len(parts) == 4
+            and parts[0] == "blocks"
+            and parts[1].isdigit()
+            and parts[2] == "attn1"
+            and _is_rwkv_attn_subkey(parts[3])
+        ):
+            indices.add(int(parts[1]))
     return sorted(indices)
 
 
@@ -615,12 +689,12 @@ def save_fused_rwkv_weights(
     transformer_2: Optional[Any] = None,
     expert_prefix: str = "",
     merge_existing: bool = True,
+    include_all_trainable: bool = False,
 ) -> Tuple[Path, Path]:
     """Save compact RWKV-7 fused weights (single or dual MoE transformers) + config JSON.
 
-    When training dual-expert MoE models one expert at a time (`expert_prefix='transformer'` or
-    `expert_prefix='transformer_2'`), `merge_existing=True` preserves previously saved weights
-    for the sibling expert in `output_dir` instead of overwriting them.
+    When `include_all_trainable=True` (e.g. `--unfreeze-all`), also saves all unfrozen non-teacher
+    transformer parameters so reloading reproduces the trained model completely.
     """
     import torch
 
@@ -629,8 +703,16 @@ def save_fused_rwkv_weights(
 
     delta: Dict[str, Any] = {}
     if transformer_2 is not None:
-        delta.update(extract_fused_rwkv_state_dict(transformer, prefix="transformer"))
-        delta.update(extract_fused_rwkv_state_dict(transformer_2, prefix="transformer_2"))
+        delta.update(
+            extract_fused_rwkv_state_dict(
+                transformer, prefix="transformer", include_all_trainable=include_all_trainable
+            )
+        )
+        delta.update(
+            extract_fused_rwkv_state_dict(
+                transformer_2, prefix="transformer_2", include_all_trainable=include_all_trainable
+            )
+        )
     else:
         if merge_existing and expert_prefix in ("transformer", "transformer_2"):
             existing = _read_raw_checkpoint_dict(out)
@@ -642,7 +724,11 @@ def save_fused_rwkv_weights(
                     elif not k.startswith("transformer.") and not k.startswith("transformer_2.") and expert_prefix == "transformer_2":
                         # Upgrade legacy unprefixed primary weights to `transformer.*` when merging expert 2
                         delta[f"transformer.{k}"] = v
-        delta.update(extract_fused_rwkv_state_dict(transformer, prefix=expert_prefix))
+        delta.update(
+            extract_fused_rwkv_state_dict(
+                transformer, prefix=expert_prefix, include_all_trainable=include_all_trainable
+            )
+        )
 
     cfg_to_save = config.model_copy(deep=True)
     live_bridges = [
@@ -677,25 +763,63 @@ def _load_into_single_transformer(
     transformer: Any,
     sub_delta: Dict[str, Any],
     strict: bool,
-) -> Tuple[int, List[str], List[str]]:
+) -> Tuple[int, List[str], List[str], List[int], List[int]]:
     blocks = getattr(transformer, "blocks", [])
+    rwkv_block_indices = {
+        idx
+        for idx, b in enumerate(blocks)
+        if _get_rwkv_submodule(getattr(b, "attn1", None)) is not None
+    }
     per_block: Dict[int, Dict[str, Any]] = {}
+    extra_model_sd: Dict[str, Any] = {}
     unexpected: List[str] = []
     missing: List[str] = []
+    missing_layers: List[int] = []
+    loaded_rwkv_layers: List[int] = []
     loaded = 0
 
+    full_sd_keys = set(transformer.state_dict().keys())
+
+    # First classify each `blocks.{idx}.attn1.*` group in `sub_delta` as RWKV vs plain Attention
+    # at the block level (an RWKV block contains signature keys like `rkvg_proj.`, `w0_tmp`, `ln_x.`).
+    raw_attn1_by_block: Dict[int, Dict[str, Any]] = {}
+    other_keys: Dict[str, Any] = {}
     for k, v in sub_delta.items():
         parts = k.split(".", 3)
-        if len(parts) == 4 and parts[0] == "blocks" and parts[2] == "attn1":
-            per_block.setdefault(int(parts[1]), {})[parts[3]] = v
+        if len(parts) == 4 and parts[0] == "blocks" and parts[1].isdigit() and parts[2] == "attn1":
+            raw_attn1_by_block.setdefault(int(parts[1]), {})[parts[3]] = v
+        else:
+            other_keys[k] = v
+
+    for idx_b, sub_map in raw_attn1_by_block.items():
+        block_is_rwkv_in_ckpt = any(_is_rwkv_attn_subkey(sk) for sk in sub_map.keys())
+        if idx_b in rwkv_block_indices:
+            if block_is_rwkv_in_ckpt:
+                per_block[idx_b] = sub_map
+            else:
+                # Plain Attention keys from a hybrid checkpoint must NOT load into an RWKV block
+                unexpected.extend(f"blocks.{idx_b}.attn1.{sk}" for sk in sub_map)
+        else:
+            for sk, tv in sub_map.items():
+                full_k = f"blocks.{idx_b}.attn1.{sk}"
+                if full_k in full_sd_keys:
+                    extra_model_sd[full_k] = tv
+                else:
+                    unexpected.append(full_k)
+
+    for k, v in other_keys.items():
+        if k in full_sd_keys:
+            extra_model_sd[k] = v
         else:
             unexpected.append(k)
 
     for idx, block in enumerate(blocks):
         rmod = _get_rwkv_submodule(getattr(block, "attn1", None))
         if idx not in per_block:
-            if strict and rmod is not None:
-                missing.extend(f"blocks.{idx}.attn1.{m}" for m in rmod.state_dict().keys())
+            if rmod is not None:
+                missing_layers.append(idx)
+                if strict:
+                    missing.extend(f"blocks.{idx}.attn1.{m}" for m in rmod.state_dict().keys())
             continue
         if rmod is None:
             unexpected.extend(f"blocks.{idx}.attn1.{sk}" for sk in per_block[idx])
@@ -704,13 +828,24 @@ def _load_into_single_transformer(
         res = rmod.load_state_dict(sub_sd, strict=strict)
         missing.extend(f"blocks.{idx}.attn1.{m}" for m in res.missing_keys)
         unexpected.extend(f"blocks.{idx}.attn1.{u}" for u in res.unexpected_keys)
-        loaded += len(sub_sd)
+        loaded_here = len(sub_sd) - len(res.unexpected_keys)
+        loaded += loaded_here
+        if loaded_here > 0 and not res.missing_keys:
+            loaded_rwkv_layers.append(idx)
+
+    if extra_model_sd:
+        res_extra = transformer.load_state_dict(extra_model_sd, strict=False)
+        unexpected.extend(res_extra.unexpected_keys)
+        loaded_extra = set(extra_model_sd.keys()) - set(res_extra.unexpected_keys)
+        loaded += len(loaded_extra)
+        prev_extra = set(getattr(transformer, "_rwkv_loaded_extra_param_names", set()) or set())
+        transformer._rwkv_loaded_extra_param_names = prev_extra | loaded_extra
 
     for idx, sub_sd in per_block.items():
         if idx < 0 or idx >= len(blocks):
             unexpected.extend(f"blocks.{idx}.attn1.{sk}" for sk in sub_sd)
 
-    return loaded, missing, unexpected
+    return loaded, missing, unexpected, missing_layers, sorted(loaded_rwkv_layers)
 
 
 def load_fused_rwkv_weights(
@@ -719,6 +854,9 @@ def load_fused_rwkv_weights(
     strict: bool = True,
     transformer_2: Optional[Any] = None,
     target_expert: Optional[str] = None,
+    *,
+    require_non_empty: bool = True,
+    allow_missing_layers: Optional[set[int]] = None,
 ) -> Dict[str, Any]:
     """Load a compact RWKV-7 delta checkpoint into single or dual fused transformers."""
     ckpt = Path(checkpoint_path)
@@ -732,6 +870,7 @@ def load_fused_rwkv_weights(
         raise FileNotFoundError(f"RWKV fusion checkpoint not found: {ckpt}")
 
     has_prefixed = any(k.startswith("transformer.") or k.startswith("transformer_2.") for k in delta)
+    available_experts = inspect_checkpoint_experts(ckpt)
     warnings: List[str] = []
 
     if transformer_2 is None and target_expert in ("transformer", "transformer_2") and has_prefixed:
@@ -740,12 +879,32 @@ def load_fused_rwkv_weights(
         sub = {k.removeprefix(pref): v for k, v in delta.items() if k.startswith(pref)}
         if not sub and target_expert == "transformer":
             sub = {k: v for k, v in delta.items() if not k.startswith("transformer_2.")}
-        loaded, missing, unexpected = _load_into_single_transformer(transformer, sub, strict=strict)
+        loaded, missing, unexpected, missing_layers, loaded_rwkv_layers = _load_into_single_transformer(
+            transformer, sub, strict=strict
+        )
+        if missing_layers:
+            unallowed = [
+                i for i in missing_layers if allow_missing_layers is None or i not in allow_missing_layers
+            ]
+            warnings.append(
+                f"Expert '{target_expert}' missing RWKV layers {missing_layers} from checkpoint {ckpt}"
+            )
+            if strict or (allow_missing_layers is not None and unallowed):
+                raise ValueError(
+                    f"Checkpoint '{ckpt}' missing required RWKV layers {unallowed} for expert '{target_expert}'"
+                )
+        if require_non_empty and loaded == 0:
+            raise ValueError(
+                f"Checkpoint '{ckpt}' loaded 0 tensors for target_expert='{target_expert}' "
+                f"(available experts in checkpoint: {available_experts})."
+            )
         return {
             "checkpoint": str(ckpt),
             "loaded_tensors": loaded,
             "missing_keys": missing,
             "unexpected_keys": unexpected,
+            "missing_layers": missing_layers,
+            "loaded_rwkv_layers": loaded_rwkv_layers,
             "warnings": warnings,
         }
 
@@ -756,26 +915,59 @@ def load_fused_rwkv_weights(
         d1 = delta
         d2 = {}
 
-    loaded, missing, unexpected = _load_into_single_transformer(transformer, d1, strict=strict)
+    loaded, missing, unexpected, missing_layers, loaded_rwkv_layers = _load_into_single_transformer(
+        transformer, d1, strict=strict
+    )
+    if missing_layers:
+        unallowed = [
+            i for i in missing_layers if allow_missing_layers is None or i not in allow_missing_layers
+        ]
+        warnings.append(f"Primary transformer missing RWKV layers {missing_layers} from checkpoint {ckpt}")
+        if strict or (allow_missing_layers is not None and unallowed):
+            raise ValueError(
+                f"Checkpoint '{ckpt}' missing required RWKV layers {unallowed} for primary transformer"
+            )
+
+    missing_layers_2: List[int] = []
+    loaded_rwkv_layers_2: List[int] = []
     if transformer_2 is not None:
         if d2:
-            l2, m2, u2 = _load_into_single_transformer(transformer_2, d2, strict=strict)
+            l2, m2, u2, ml2, lr2 = _load_into_single_transformer(transformer_2, d2, strict=strict)
             loaded += l2
             missing.extend(f"transformer_2.{x}" for x in m2)
             unexpected.extend(f"transformer_2.{x}" for x in u2)
+            missing_layers_2 = ml2
+            loaded_rwkv_layers_2 = lr2
+            if ml2:
+                warnings.append(
+                    f"Secondary transformer_2 missing RWKV layers {ml2} from checkpoint {ckpt}"
+                )
+                if strict:
+                    raise ValueError(
+                        f"Checkpoint '{ckpt}' missing required RWKV layers {ml2} for transformer_2"
+                    )
         else:
-            warnings.append(
+            msg = (
                 "Dual-expert MoE pipeline has `transformer_2`, but checkpoint contains no `transformer_2.*` weights! "
                 "Train `--target-expert transformer_2` into the same checkpoint directory before full MoE inference."
             )
+            warnings.append(msg)
             if strict:
-                _, m2, _ = _load_into_single_transformer(transformer_2, {}, strict=True)
-                missing.extend(f"transformer_2.{x}" for x in m2)
+                raise ValueError(msg)
+
+    if require_non_empty and loaded == 0:
+        raise ValueError(
+            f"Checkpoint '{ckpt}' loaded 0 tensors (available experts in checkpoint: {available_experts})."
+        )
 
     return {
         "checkpoint": str(ckpt),
         "loaded_tensors": loaded,
         "missing_keys": missing,
         "unexpected_keys": unexpected,
+        "missing_layers": missing_layers,
+        "missing_layers_2": missing_layers_2,
+        "loaded_rwkv_layers": loaded_rwkv_layers,
+        "loaded_rwkv_layers_2": loaded_rwkv_layers_2,
         "warnings": warnings,
     }

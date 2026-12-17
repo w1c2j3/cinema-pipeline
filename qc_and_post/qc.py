@@ -127,28 +127,79 @@ def _compute_center_detail_and_anisotropy(rgb_bytes: bytes, width: int, height: 
     return detail, anisotropy
 
 
-def _extract_frame_bytes_list(video_source: Any, max_sampled_frames: int = 64) -> List[Tuple[bytes, int, int]]:
-    """Convert an MP4 path, numpy [T, H, W, 3] array, or sequence of bytes/PIL images into RGB byte frames."""
+def _compute_uniform_sample_indices(total_frames: int, max_sampled_frames: int) -> List[int]:
+    """Compute sorted uniform frame indices spanning `[0, total_frames - 1]` inclusively."""
+    if total_frames <= 0 or max_sampled_frames <= 0:
+        return []
+    if total_frames <= max_sampled_frames:
+        return list(range(total_frames))
+    if max_sampled_frames == 1:
+        return [0]
+    idxs = {
+        round(i * (total_frames - 1) / (max_sampled_frames - 1))
+        for i in range(max_sampled_frames)
+    }
+    idxs.add(0)
+    idxs.add(total_frames - 1)
+    return sorted(idxs)
+
+
+def _extract_video_frames_with_meta(
+    video_source: Any,
+    max_sampled_frames: int = 64,
+) -> Tuple[List[Tuple[bytes, int, int]], int, Optional[float]]:
+    """Extract uniformly sampled RGB frames spanning the full clip plus `(total_frames, native_fps)`.
+
+    Always covers the start, interior, and true tail of the video (never stops at frame 64 or 256).
+    """
     if isinstance(video_source, (str, Path)):
         p = Path(video_source)
-        if not p.exists():
-            return []
+        if not p.exists() or p.stat().st_size == 0:
+            return [], 0, None
         try:
+            from collections import deque
             import imageio.v3 as iio  # type: ignore
 
-            frames_out: List[Tuple[bytes, int, int]] = []
-            raw_list = []
-            for frame in iio.imiter(str(p)):
-                raw_list.append(frame)
-                if len(raw_list) >= max_sampled_frames * 4:
-                    break
-            stride = max(1, len(raw_list) // max_sampled_frames)
-            for f in raw_list[::stride][:max_sampled_frames]:
+            native_fps: Optional[float] = None
+            try:
+                meta = iio.immeta(str(p))
+                fps_val = meta.get("fps") if isinstance(meta, dict) else None
+                if fps_val is not None and float(fps_val) > 0:
+                    native_fps = float(fps_val)
+            except Exception:
+                native_fps = None
+
+            # Stream through ALL frames so long clips never miss tail corruption.
+            # Keep bounded ring of sampled frames + guaranteed tail buffer.
+            tail_keep = min(16, max(4, max_sampled_frames // 4))
+            tail_buf: deque[Tuple[int, Tuple[bytes, int, int]]] = deque(maxlen=tail_keep)
+            kept: List[Tuple[int, Tuple[bytes, int, int]]] = []
+            max_body_buf = max(max_sampled_frames * 2, 128)
+            stride = 1
+            total_frames = 0
+            for idx, f in enumerate(iio.imiter(str(p))):
+                total_frames += 1
                 h, w = int(f.shape[0]), int(f.shape[1])
-                frames_out.append((f[..., :3].tobytes(), w, h))
-            return frames_out
+                entry = (idx, (f[..., :3].tobytes(), w, h))
+                tail_buf.append(entry)
+                if idx % stride == 0:
+                    kept.append(entry)
+                    if len(kept) > max_body_buf:
+                        kept = kept[::2]
+                        stride *= 2
+
+            if total_frames == 0:
+                return [], 0, native_fps
+
+            merged_by_idx: Dict[int, Tuple[bytes, int, int]] = {i: fr for i, fr in kept}
+            for i, fr in tail_buf:
+                merged_by_idx[i] = fr
+            all_sorted = sorted(merged_by_idx.items(), key=lambda kv: kv[0])
+            pick_idxs = _compute_uniform_sample_indices(len(all_sorted), max_sampled_frames)
+            frames_out = [all_sorted[i][1] for i in pick_idxs]
+            return frames_out, total_frames, native_fps
         except Exception:
-            return []
+            return [], 0, None
 
     if hasattr(video_source, "shape") and hasattr(video_source, "tobytes"):
         # Numpy array or torch tensor [T, H, W, 3]
@@ -156,17 +207,27 @@ def _extract_frame_bytes_list(video_source: Any, max_sampled_frames: int = 64) -
             arr = video_source.detach().cpu()
             t = int(arr.shape[0])
             h, w = int(arr.shape[1]), int(arr.shape[2])
-            stride = max(1, t // max_sampled_frames)
-            return [(bytes(arr[i, :, :, :3].contiguous().view(-1).tolist()), w, h) for i in range(0, t, stride)]
+            idxs = _compute_uniform_sample_indices(t, max_sampled_frames)
+            return (
+                [(bytes(arr[i, :, :, :3].contiguous().view(-1).tolist()), w, h) for i in idxs],
+                t,
+                None,
+            )
         t = int(video_source.shape[0])
         h, w = int(video_source.shape[1]), int(video_source.shape[2])
-        stride = max(1, t // max_sampled_frames)
-        return [(video_source[i, :, :, :3].tobytes(), w, h) for i in range(0, t, stride)]
+        idxs = _compute_uniform_sample_indices(t, max_sampled_frames)
+        return (
+            [(video_source[i, :, :, :3].tobytes(), w, h) for i in idxs],
+            t,
+            None,
+        )
 
     if isinstance(video_source, Sequence):
+        t = len(video_source)
+        idxs = _compute_uniform_sample_indices(t, max_sampled_frames)
         out: List[Tuple[bytes, int, int]] = []
-        stride = max(1, len(video_source) // max_sampled_frames)
-        for item in video_source[::stride][:max_sampled_frames]:
+        for i in idxs:
+            item = video_source[i]
             if isinstance(item, tuple) and len(item) == 3 and isinstance(item[0], (bytes, bytearray)):
                 out.append((bytes(item[0]), int(item[1]), int(item[2])))
             elif hasattr(item, "convert") and hasattr(item, "size"):
@@ -176,9 +237,15 @@ def _extract_frame_bytes_list(video_source: Any, max_sampled_frames: int = 64) -
             elif hasattr(item, "shape") and hasattr(item, "tobytes"):
                 h, w = int(item.shape[0]), int(item.shape[1])
                 out.append((item[..., :3].tobytes(), w, h))
-        return out
+        return out, t, None
 
-    return []
+    return [], 0, None
+
+
+def _extract_frame_bytes_list(video_source: Any, max_sampled_frames: int = 64) -> List[Tuple[bytes, int, int]]:
+    """Convert an MP4 path, numpy [T, H, W, 3] array, or sequence of bytes/PIL images into RGB byte frames."""
+    frames, _, _ = _extract_video_frames_with_meta(video_source, max_sampled_frames=max_sampled_frames)
+    return frames
 
 
 def evaluate_shot_qc(
@@ -239,23 +306,52 @@ def evaluate_video_clip_qc(
     keyframe_rgb: Optional[bytes] = None,
     attempt: int = 1,
     allow_static: bool = False,
+    expected_frames: Optional[int] = None,
+    expected_fps: Optional[float] = None,
 ) -> QCReport:
-    """Run temporal flickering, long-horizon color/exposure drift, motion activity, and grey-out QC on rendered video.
+    """Run temporal flickering, long-horizon color/exposure drift, motion activity, duration, and grey-out QC.
 
-    Prevents corrupted, strobing, BF16-drifted, or frozen ("static PPT") video clips from entering
+    Prevents corrupted, truncated, strobing, BF16-drifted, or frozen ("static PPT") video clips from entering
     final mastering or contaminating `rwkv_datalake/manifest.jsonl`.
     """
-    frames = _extract_frame_bytes_list(video_source)
+    frames, total_frames, native_fps = _extract_video_frames_with_meta(video_source)
     failures: List[str] = []
-    if not frames:
+    if not frames or total_frames <= 0:
         return QCReport(
             shot_id=shot.shot_id,
             attempt=attempt,
             passed=False,
             score=0.0,
-            metrics={"sampled_frames": 0.0},
+            metrics={"sampled_frames": 0.0, "total_frames": 0.0},
             failure_reasons=["unreadable_or_empty_video_clip"],
         )
+
+    if total_frames < 2:
+        failures.append(f"insufficient_video_frames(total={total_frames}<2)")
+
+    eff_fps = expected_fps if (expected_fps is not None and expected_fps > 0) else native_fps
+    exp_f = expected_frames
+    if exp_f is None and eff_fps is not None and shot.duration_ms > 0:
+        exp_f = max(2, round(shot.duration_ms * eff_fps / 1000.0))
+    if exp_f is not None and exp_f >= 2:
+        min_acceptable = max(2, int(round(exp_f * 0.85)))
+        if total_frames < min_acceptable:
+            failures.append(f"truncated_video_duration(actual={total_frames},expected={exp_f})")
+
+    # Always verify actual media FPS & duration when native_fps is known (catches e.g. 32fps 4s clip
+    # posing as 16fps 8s clip even when frame counts match).
+    if native_fps is not None and native_fps > 0:
+        if expected_fps is not None and expected_fps > 0:
+            fps_rel_err = abs(native_fps - expected_fps) / expected_fps
+            if fps_rel_err > 0.15:
+                failures.append(f"source_fps_mismatch(actual={native_fps:.2f},expected={expected_fps:.2f})")
+        if shot.duration_ms > 0:
+            actual_dur_s = total_frames / native_fps
+            target_dur_s = shot.duration_ms / 1000.0
+            if actual_dur_s < target_dur_s * 0.85:
+                failures.append(
+                    f"source_duration_too_short(actual={actual_dur_s:.2f}s,expected={target_dur_s:.2f}s)"
+                )
 
     lums: List[float] = []
     stds: List[float] = []
@@ -356,6 +452,8 @@ def evaluate_video_clip_qc(
         score=overall,
         metrics={
             "sampled_frames": float(len(frames)),
+            "total_frames": float(total_frames),
+            "native_fps": round(native_fps, 3) if native_fps is not None else 0.0,
             "mean_luminance": round(mean_lum, 4),
             "mean_std_luminance": round(mean_std, 4),
             "temporal_flicker": round(flicker_index, 5),
@@ -373,57 +471,115 @@ def evaluate_video_clip_qc(
 
 
 def _compute_structural_fidelity_metrics(wan_source: Any, rwkv_source: Any) -> Tuple[float, float, float]:
-    """Compute frame-aligned PSNR (dB), mean 8x8-patch SSIM, and tail-quarter SSIM between baseline & candidate videos.
+    """Compute time-aligned PSNR (dB), mean 8x8-patch SSIM, and tail-quarter SSIM between baseline & candidate videos.
 
-    Eliminates false-positive acceptance when global luminance/Laplacian stats look normal while local facial
-    geometry, moving limbs, or multi-segment structure have drifted or melted.
+    Rejects truncated/length-mismatched candidates and always samples the true tail of both clips.
     """
     import math
-    import numpy as np
 
-    w_frames = _extract_frame_bytes_list(wan_source)
-    r_frames = _extract_frame_bytes_list(rwkv_source)
-    if not w_frames or not r_frames:
+    w_frames, w_total, _ = _extract_video_frames_with_meta(wan_source)
+    r_frames, r_total, _ = _extract_video_frames_with_meta(rwkv_source)
+    if not w_frames or not r_frames or w_total <= 0 or r_total <= 0:
         return (0.0, 0.0, 0.0)
 
-    n = min(len(w_frames), len(r_frames))
-    sample_idxs = sorted({0, n // 4, n // 2, (3 * n) // 4, max(0, n - 2), n - 1})
+    max_total = max(w_total, r_total)
+    if abs(w_total - r_total) > max(2, int(round(0.10 * max_total))):
+        return (0.0, 0.0, 0.0)
+
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        np = None  # type: ignore
+
+    # Sample across normalized timestamps covering start, interior, and true tail
+    time_fracs = [0.0, 0.25, 0.50, 0.75, 0.88, 1.0]
+    if len(w_frames) >= 2 and len(r_frames) >= 2:
+        # Also include the penultimate sampled frame for tail stability
+        penult_frac = (len(w_frames) - 2) / max(1, len(w_frames) - 1)
+        if penult_frac not in time_fracs:
+            time_fracs.append(penult_frac)
+        time_fracs = sorted(set(time_fracs))
+
     psnrs: List[float] = []
     ssims: List[float] = []
     tail_ssims: List[float] = []
     c1 = 0.01 ** 2
     c2 = 0.03 ** 2
 
-    for idx in sample_idxs:
-        wb, ww, wh = w_frames[idx]
-        rb, rw, rh = r_frames[idx]
+    for frac in time_fracs:
+        wi = min(len(w_frames) - 1, max(0, round(frac * (len(w_frames) - 1))))
+        ri = min(len(r_frames) - 1, max(0, round(frac * (len(r_frames) - 1))))
+        wb, ww, wh = w_frames[wi]
+        rb, rw, rh = r_frames[ri]
         if ww != rw or wh != rh or len(wb) < ww * wh * 3 or len(rb) < rw * rh * 3:
             continue
-        wa = np.frombuffer(wb[: ww * wh * 3], dtype=np.uint8).reshape(wh, ww, 3).astype(np.float32) / 255.0
-        ra = np.frombuffer(rb[: rw * rh * 3], dtype=np.uint8).reshape(rh, rw, 3).astype(np.float32) / 255.0
-        mse = float(np.mean((wa - ra) ** 2))
-        psnr = 99.0 if mse <= 1e-10 else min(99.0, 10.0 * math.log10(1.0 / mse))
-        psnrs.append(psnr)
 
-        # Luminance 8x8 block Wang-Bovik SSIM
-        wl = 0.299 * wa[..., 0] + 0.587 * wa[..., 1] + 0.114 * wa[..., 2]
-        rl = 0.299 * ra[..., 0] + 0.587 * ra[..., 1] + 0.114 * ra[..., 2]
-        bh = (wh // 8) * 8
-        bw = (ww // 8) * 8
-        if bh >= 8 and bw >= 8:
-            wb8 = wl[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
-            rb8 = rl[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
-            mx = wb8.mean(axis=1)
-            my = rb8.mean(axis=1)
-            vx = wb8.var(axis=1)
-            vy = rb8.var(axis=1)
-            cov = ((wb8 - mx[:, None]) * (rb8 - my[:, None])).mean(axis=1)
-            ssim_map = ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx ** 2 + my ** 2 + c1) * (vx + vy + c2))
-            f_ssim = float(np.mean(ssim_map))
+        if np is not None:
+            wa = np.frombuffer(wb[: ww * wh * 3], dtype=np.uint8).reshape(wh, ww, 3).astype(np.float32) / 255.0
+            ra = np.frombuffer(rb[: rw * rh * 3], dtype=np.uint8).reshape(rh, rw, 3).astype(np.float32) / 255.0
+            mse = float(np.mean((wa - ra) ** 2))
+            psnr = 99.0 if mse <= 1e-10 else min(99.0, 10.0 * math.log10(1.0 / mse))
+            psnrs.append(psnr)
+
+            wl = 0.299 * wa[..., 0] + 0.587 * wa[..., 1] + 0.114 * wa[..., 2]
+            rl = 0.299 * ra[..., 0] + 0.587 * ra[..., 1] + 0.114 * ra[..., 2]
+            bh = (wh // 8) * 8
+            bw = (ww // 8) * 8
+            if bh >= 8 and bw >= 8:
+                wb8 = wl[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+                rb8 = rl[:bh, :bw].reshape(bh // 8, 8, bw // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+                mx = wb8.mean(axis=1)
+                my = rb8.mean(axis=1)
+                vx = wb8.var(axis=1)
+                vy = rb8.var(axis=1)
+                cov = ((wb8 - mx[:, None]) * (rb8 - my[:, None])).mean(axis=1)
+                ssim_map = ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx ** 2 + my ** 2 + c1) * (vx + vy + c2))
+                f_ssim = float(np.mean(ssim_map))
+            else:
+                f_ssim = 1.0 if mse <= 1e-6 else 0.0
         else:
-            f_ssim = 1.0 if mse <= 1e-6 else 0.0
+            # Pure-Python fallback when numpy is unavailable
+            total_bytes = ww * wh * 3
+            inv255 = 1.0 / 255.0
+            sq_err = 0.0
+            for bi in range(total_bytes):
+                d = (wb[bi] - rb[bi]) * inv255
+                sq_err += d * d
+            mse = sq_err / max(1, total_bytes)
+            psnr = 99.0 if mse <= 1e-10 else min(99.0, 10.0 * math.log10(1.0 / mse))
+            psnrs.append(psnr)
+
+            wl_vals = [
+                (0.299 * wb[p] + 0.587 * wb[p + 1] + 0.114 * wb[p + 2]) * inv255
+                for p in range(0, total_bytes, 3)
+            ]
+            rl_vals = [
+                (0.299 * rb[p] + 0.587 * rb[p + 1] + 0.114 * rb[p + 2]) * inv255
+                for p in range(0, total_bytes, 3)
+            ]
+            bh = (wh // 8) * 8
+            bw = (ww // 8) * 8
+            if bh >= 8 and bw >= 8:
+                blk_ssims: List[float] = []
+                for by in range(0, bh, 8):
+                    for bx in range(0, bw, 8):
+                        xs = [wl_vals[(by + dy) * ww + (bx + dx)] for dy in range(8) for dx in range(8)]
+                        ys = [rl_vals[(by + dy) * ww + (bx + dx)] for dy in range(8) for dx in range(8)]
+                        mx = sum(xs) / 64.0
+                        my = sum(ys) / 64.0
+                        vx = sum((x - mx) ** 2 for x in xs) / 64.0
+                        vy = sum((y - my) ** 2 for y in ys) / 64.0
+                        cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / 64.0
+                        blk_ssims.append(
+                            ((2.0 * mx * my + c1) * (2.0 * cov + c2))
+                            / ((mx * mx + my * my + c1) * (vx + vy + c2))
+                        )
+                f_ssim = sum(blk_ssims) / len(blk_ssims)
+            else:
+                f_ssim = 1.0 if mse <= 1e-6 else 0.0
+
         ssims.append(f_ssim)
-        if idx >= (3 * n) // 4:
+        if frac >= 0.75:
             tail_ssims.append(f_ssim)
 
     if not ssims:
@@ -466,9 +622,18 @@ def compare_video_backends_acceptance(
     )
     luminance_ok = lum_delta <= 0.032
     sharpness_ok = detail_ratio >= 0.78
+    wan_total_f = int(wan_qc.metrics.get("total_frames", 0))
+    rwkv_total_f = int(rwkv_qc.metrics.get("total_frames", 0))
+    duration_ok = (
+        wan_total_f >= 2
+        and rwkv_total_f >= 2
+        and abs(wan_total_f - rwkv_total_f) <= max(2, int(round(0.10 * max(wan_total_f, rwkv_total_f))))
+    )
     structure_ok = mean_ssim >= 0.73 and tail_ssim >= 0.65 and psnr_db >= 20.8
 
     reject_reasons: List[str] = list(rwkv_qc.failure_reasons)
+    if not duration_ok:
+        reject_reasons.append(f"duration_frame_count_mismatch(rwkv={rwkv_total_f},wan={wan_total_f})")
     if not flicker_ok:
         reject_reasons.append("flicker_exceeds_baseline")
     if not motion_ok:
@@ -488,6 +653,7 @@ def compare_video_backends_acceptance(
         "shot_id": shot.shot_id,
         "accepted": bool(
             rwkv_qc.passed
+            and duration_ok
             and flicker_ok
             and motion_ok
             and drift_ok

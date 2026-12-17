@@ -60,8 +60,46 @@ def load_manifest_rows(manifest_path: Path | str) -> List[Dict[str, Any]]:
     return rows
 
 
-def _read_video_windows(clip_path: Path, window_frames: int, stride_frames: int = 0, max_windows: int = 8):
-    """Stream one or multiple `window_frames` windows across the full clip so active motion is fully covered."""
+def extract_causal_prefix_frames(
+    all_frames: List[Any],
+    start_frame: int,
+    max_prefix_frames: int = 17,
+) -> tuple[Optional[Any], Optional[tuple[int, int]]]:
+    """Extract a strictly causal `(4k + 1)`-frame history window ending at `start_frame` (inclusive).
+
+    Allows at most the single shared anchor frame at `start_frame` and asserts that no
+    frame strictly after `start_frame` can ever leak into the prefix state.
+    """
+    if start_frame <= 0 or not all_frames:
+        return None, None
+    prefix_end = min(int(start_frame), len(all_frames) - 1)
+    avail = prefix_end + 1
+    if avail < 5:
+        return None, None
+    cap = min(int(max_prefix_frames), avail)
+    prefix_len = ((cap - 1) // 4) * 4 + 1
+    if prefix_len < 5:
+        return None, None
+    prefix_start = prefix_end - prefix_len + 1
+    assert prefix_end <= start_frame, (
+        f"Causal prefix leakage detected: prefix_end={prefix_end} > start_frame={start_frame}"
+    )
+    try:
+        import numpy as np  # type: ignore
+
+        prefix_arr = np.stack(all_frames[prefix_start : prefix_end + 1], axis=0)
+    except ImportError:
+        prefix_arr = list(all_frames[prefix_start : prefix_end + 1])
+    return prefix_arr, (prefix_start, prefix_end)
+
+
+def _read_video_frames_and_windows(
+    clip_path: Path,
+    window_frames: int,
+    stride_frames: int = 0,
+    max_windows: int = 8,
+) -> tuple[List[Any], List[tuple[int, Any]]]:
+    """Stream full bounded frame list and one or multiple `window_frames` windows across the clip."""
     import imageio.v3 as iio
     import numpy as np
 
@@ -80,13 +118,13 @@ def _read_video_windows(clip_path: Path, window_frames: int, stride_frames: int 
         frames_list = [arr[i, ..., :3] for i in range(min(len(arr), max_read))]
 
     if not frames_list:
-        return []
+        return [], []
     total = len(frames_list)
     if total <= window_frames or stride_frames <= 0:
         padded = list(frames_list[:window_frames])
         if len(padded) < window_frames:
             padded.extend([padded[-1]] * (window_frames - len(padded)))
-        return [(0, np.stack(padded, axis=0))]
+        return frames_list, [(0, np.stack(padded, axis=0))]
 
     windows = []
     starts = list(range(0, max(1, total - window_frames + 1), stride_frames))
@@ -97,6 +135,17 @@ def _read_video_windows(clip_path: Path, window_frames: int, stride_frames: int 
         if len(chunk) < window_frames:
             chunk.extend([chunk[-1]] * (window_frames - len(chunk)))
         windows.append((s_idx, np.stack(chunk, axis=0)))
+    return frames_list, windows
+
+
+def _read_video_windows(clip_path: Path, window_frames: int, stride_frames: int = 0, max_windows: int = 8):
+    """Stream one or multiple `window_frames` windows across the full clip so active motion is fully covered."""
+    _, windows = _read_video_frames_and_windows(
+        clip_path=clip_path,
+        window_frames=window_frames,
+        stride_frames=stride_frames,
+        max_windows=max_windows,
+    )
     return windows
 
 
@@ -265,7 +314,7 @@ def main() -> None:
             clip_p = Path(row["clip_path"])
             if not clip_p.exists():
                 continue
-            windows = _read_video_windows(
+            all_frames, windows = _read_video_frames_and_windows(
                 clip_p,
                 window_frames=target_frames,
                 stride_frames=args.stride_frames,
@@ -289,10 +338,6 @@ def main() -> None:
                 )
             neg_emb_cpu = neg_cache[neg_text]
 
-            prev_tail_lat_cpu = None
-            prev_tail_cond_cpu = None
-            prev_tail_ff_cpu = None
-
             for w_idx, (start_frame, frames) in enumerate(windows):
                 arr = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 127.5 - 1.0
                 arr = _resize_preserve_aspect_center_crop(arr, args.height, args.width)
@@ -300,11 +345,22 @@ def main() -> None:
 
                 lat, cond_lat, first_lat = encode_video_i2v_latents(vae, vid, mean_t, std_t)
 
-                # Also encode exact 17-frame tail (`T_lat = 5`) for true 3D-VAE cross-chunk State-Passing training!
-                tail_len = min(17, int(vid.shape[2]))
-                tail_len = ((tail_len - 1) // 4) * 4 + 1 if tail_len >= 5 else tail_len
-                tail_vid = vid[:, :, -tail_len:, :, :]
-                t_lat_tail, t_cond_tail, t_ff_tail = encode_video_i2v_latents(vae, tail_vid, mean_t, std_t)
+                # Extract strictly causal prefix ending at `start_frame` (never past `start_frame`!)
+                prefix_arr, prefix_range = extract_causal_prefix_frames(
+                    all_frames, start_frame=start_frame, max_prefix_frames=17
+                )
+                prefix_lat_cpu = None
+                prefix_cond_cpu = None
+                prefix_ff_cpu = None
+                if prefix_arr is not None and prefix_range is not None:
+                    assert prefix_range[1] <= start_frame
+                    p_arr = torch.from_numpy(prefix_arr).permute(0, 3, 1, 2).float() / 127.5 - 1.0
+                    p_arr = _resize_preserve_aspect_center_crop(p_arr, args.height, args.width)
+                    p_vid = p_arr.permute(1, 0, 2, 3).unsqueeze(0).to(device=device, dtype=torch.float32)
+                    p_lat, p_cond, p_ff = encode_video_i2v_latents(vae, p_vid, mean_t, std_t)
+                    prefix_lat_cpu = p_lat.squeeze(0).to(dtype=dtype).cpu()
+                    prefix_cond_cpu = p_cond.squeeze(0).to(dtype=dtype).cpu()
+                    prefix_ff_cpu = p_ff.squeeze(0).to(dtype=dtype).cpu()
 
                 img_emb_cpu = None
                 if image_encoder is not None and image_processor is not None:
@@ -319,6 +375,7 @@ def main() -> None:
                     )
                     img_emb_cpu = img_feat.squeeze(0).to(dtype=dtype).cpu()
 
+                prefix_t_lat = int(prefix_lat_cpu.shape[1]) if prefix_lat_cpu is not None else 0
                 shard_payload: Dict[str, Any] = {
                     "latent": lat.squeeze(0).to(dtype=dtype).cpu(),
                     "cond_latent": cond_lat.squeeze(0).to(dtype=dtype).cpu(),
@@ -329,22 +386,20 @@ def main() -> None:
                         "shot_id": row["shot_id"],
                         "window_index": w_idx,
                         "start_frame": start_frame,
+                        "prefix_frame_range": list(prefix_range) if prefix_range is not None else None,
+                        "prefix_latent_frames": prefix_t_lat,
                         "prompt": row["prompt"],
                         "width": args.width,
                         "height": args.height,
                         "num_frames": target_frames,
                     },
                 }
-                if prev_tail_lat_cpu is not None and prev_tail_cond_cpu is not None and prev_tail_ff_cpu is not None:
-                    shard_payload["prefix_latent"] = prev_tail_lat_cpu
-                    shard_payload["prefix_cond_latent"] = prev_tail_cond_cpu
-                    shard_payload["prefix_first_frame_latent"] = prev_tail_ff_cpu
+                if prefix_lat_cpu is not None and prefix_cond_cpu is not None and prefix_ff_cpu is not None:
+                    shard_payload["prefix_latent"] = prefix_lat_cpu
+                    shard_payload["prefix_cond_latent"] = prefix_cond_cpu
+                    shard_payload["prefix_first_frame_latent"] = prefix_ff_cpu
                 if img_emb_cpu is not None:
                     shard_payload["image_embeds"] = img_emb_cpu
-
-                prev_tail_lat_cpu = t_lat_tail.squeeze(0).to(dtype=dtype).cpu()
-                prev_tail_cond_cpu = t_cond_tail.squeeze(0).to(dtype=dtype).cpu()
-                prev_tail_ff_cpu = t_ff_tail.squeeze(0).to(dtype=dtype).cpu()
 
                 shard_path = out_dir / f"r{rank:02d}_{idx:05d}_w{w_idx:02d}_{row['shot_id']}{tag_suf}.pt"
                 torch.save(shard_payload, str(shard_path))
@@ -353,6 +408,8 @@ def main() -> None:
                         "shot_id": row["shot_id"],
                         "window_index": w_idx,
                         "start_frame": start_frame,
+                        "prefix_frame_range": list(prefix_range) if prefix_range is not None else None,
+                        "prefix_latent_frames": prefix_t_lat,
                         "has_prefix_state": "prefix_latent" in shard_payload,
                         "shard_path": str(shard_path.resolve()),
                         "width": args.width,

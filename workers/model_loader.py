@@ -263,6 +263,37 @@ def load_wan22_single_expert(
     return trans, meta
 
 
+def place_wan22_pipeline_on_device(
+    pipe: Any,
+    device: Any,
+    *,
+    dual_moe_min_vram_gb: float = 76.0,
+) -> str:
+    """Place a Wan 2.2 pipeline onto `device`, automatically using CPU offload on <=64GB GPUs (e.g. MI250 GCD).
+
+    Wan2.2-I2V-A14B Dual-Expert MoE requires ~69 GB in BF16 (transformer + transformer_2 + T5 + VAE),
+    which fits resident on 96GB GPUs (RTX PRO 6000) but OOMs on 64GB MI250 GCDs unless model CPU offload
+    is enabled.
+    """
+    import torch
+
+    has_dual_moe = getattr(pipe, "transformer_2", None) is not None
+    dev = torch.device(device)
+    if dev.type == "cuda" and has_dual_moe:
+        total_vram_gb = 0.0
+        try:
+            dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            total_vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0 ** 3)
+        except Exception:
+            total_vram_gb = 0.0
+        if 0.0 < total_vram_gb < dual_moe_min_vram_gb and hasattr(pipe, "enable_model_cpu_offload"):
+            dev_idx = dev.index if dev.index is not None else 0
+            pipe.enable_model_cpu_offload(gpu_id=dev_idx)
+            return f"model_cpu_offload(total_vram={total_vram_gb:.1f}GB<76GB)"
+    pipe.to(dev)
+    return "resident_gpu"
+
+
 def load_wan22_i2v_pipeline(
     model_id: str,
     device,
@@ -289,7 +320,9 @@ def load_wan22_i2v_pipeline(
             torch_dtype=dtype,
             local_files_only=is_local,
         )
-        return pipe.to(device) if move_to_device else pipe
+        if move_to_device:
+            place_wan22_pipeline_on_device(pipe, device)
+        return pipe
 
     target_dev = device if move_to_device else torch.device("cpu")
     model_dir = Path(model_id)

@@ -265,13 +265,15 @@ def style_worker(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     device = f"cuda:{gpu_id}"
+    is_rocm = getattr(torch.version, "hip", None) is not None
     torch.cuda.set_device(gpu_id)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    if hasattr(torch.backends.cuda, "enable_flash_sdp"):
-        torch.backends.cuda.enable_flash_sdp(True)
-    if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
-        torch.backends.cuda.enable_cudnn_sdp(True)
+    if not is_rocm:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(True)
     torch.cuda.reset_peak_memory_stats(gpu_id)
 
     t0 = time.perf_counter()

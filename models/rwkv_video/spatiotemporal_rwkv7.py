@@ -808,6 +808,15 @@ def _get_rwkv7_module_classes() -> Tuple[Any, Any]:
                         if prev_state is not None and not ctx.capture_state and ctx.current_sigma is not None:
                             sig = ctx.current_sigma.to(device=prev_state.device, dtype=torch.float32)
                             gate_s = float(self.config.state_pass_scale) * (1.0 - sig).clamp(0.0, 1.0).pow(2)
+                            if gate_s.ndim == 1:
+                                if gate_s.shape[0] == bsz:
+                                    gate_s = gate_s.repeat_interleave(expected_cells).view(
+                                        bsz * expected_cells, 1, 1, 1
+                                    )
+                                elif gate_s.shape[0] == 1:
+                                    gate_s = gate_s.view(1, 1, 1, 1)
+                                else:
+                                    gate_s = gate_s.mean().view(1, 1, 1, 1)
                             if not prev_state.requires_grad and raw_prev is not ctx.state_bank.layer_states.get(self.layer_idx):
                                 prev_state.mul_(gate_s.to(dtype=prev_state.dtype))
                             else:
@@ -1034,6 +1043,15 @@ def _get_rwkv7_module_classes() -> Tuple[Any, Any]:
                         if prev_state is not None and not ctx.capture_state and ctx.current_sigma is not None:
                             sig = ctx.current_sigma.to(device=prev_state.device, dtype=torch.float32)
                             gate_s = float(self.config.state_pass_scale) * (1.0 - sig).clamp(0.0, 1.0).pow(2)
+                            if gate_s.ndim == 1:
+                                if gate_s.shape[0] == bsz:
+                                    gate_s = gate_s.repeat_interleave(expected_cells).view(
+                                        bsz * expected_cells, 1, 1, 1
+                                    )
+                                elif gate_s.shape[0] == 1:
+                                    gate_s = gate_s.view(1, 1, 1, 1)
+                                else:
+                                    gate_s = gate_s.mean().view(1, 1, 1, 1)
                             if not prev_state.requires_grad and raw_prev is not ctx.state_bank.layer_states.get(self.layer_idx):
                                 prev_state.mul_(gate_s.to(dtype=prev_state.dtype))
                             else:

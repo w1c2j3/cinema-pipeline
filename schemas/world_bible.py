@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -111,43 +111,93 @@ class WorldBible(BaseModel):
         assets_dir: Path | str,
         project_id: str,
         title: str,
+        *,
+        project_snapshot_dir: Optional[Path | str] = None,
+        conflict_policy: Literal["overwrite", "keep_existing", "error"] = "overwrite",
+        persist_global: bool = True,
     ) -> tuple[AssetRegistry, CreativeBrief]:
-        """Register all characters/scenes/style into `AssetRegistry` and emit a Track-3 `CreativeBrief`."""
+        """Register all characters/scenes/style into `AssetRegistry` and emit a Track-3 `CreativeBrief`.
+
+        If `<assets_dir>/registry.json` already exists, loads and merges into it
+        without re-initializing or overwriting existing custom assets.
+        """
         from assets.bootstrap import (
             bootstrap_global_assets,
             write_chronolith_35mm_fma_lut,
             write_chronolith_winter_bgm_wav,
+            write_neutral_anime_cube_lut,
         )
         from ingestion.zero_track import CreativeBrief
+        from schemas.assets import compute_sha256_bytes
 
         assets_root = Path(assets_dir)
-        base_reg = bootstrap_global_assets(assets_root)
+        for sub in ("characters", "scenes", "styles", "audio_bank"):
+            (assets_root / sub).mkdir(parents=True, exist_ok=True)
+
+        if (assets_root / "registry.json").exists():
+            base_reg = AssetRegistry.load_from_dir(assets_root)
+        else:
+            base_reg = bootstrap_global_assets(assets_root, overwrite=False)
         reg = base_reg.model_copy(deep=True)
+
+        def _register_entry(bucket: dict, asset_id: str, asset: object, kind_label: str) -> None:
+            if asset_id in bucket:
+                if conflict_policy == "error" and bucket[asset_id] != asset:
+                    raise ValueError(
+                        f"Asset ID conflict for {kind_label} '{asset_id}' in {assets_root}"
+                    )
+                if conflict_policy == "keep_existing":
+                    return
+            bucket[asset_id] = asset
 
         # Register world-specific atmospheric BGM if requested
         if self.worldview.bgm_preset == "bgm_chronolith_winter":
             bgm_wav = assets_root / "audio_bank" / "bgm_chronolith_winter_90s.wav"
-            bgm_sha = write_chronolith_winter_bgm_wav(bgm_wav, duration_ms=90000)
-            reg.audio["bgm_chronolith_winter"] = AudioAsset(
-                id="bgm_chronolith_winter",
-                kind=AssetKind.BGM,
-                path=str(bgm_wav),
-                duration_ms=90000,
-                bpm=72.0,
-                mood="melancholic_industrial_winter",
-                sha256=bgm_sha,
+            if bgm_wav.exists():
+                bgm_sha = compute_sha256_bytes(bgm_wav.read_bytes())
+            else:
+                bgm_sha = write_chronolith_winter_bgm_wav(bgm_wav, duration_ms=90000)
+            _register_entry(
+                reg.audio,
+                "bgm_chronolith_winter",
+                AudioAsset(
+                    id="bgm_chronolith_winter",
+                    kind=AssetKind.BGM,
+                    path=str(bgm_wav),
+                    duration_ms=90000,
+                    bpm=72.0,
+                    mood="melancholic_industrial_winter",
+                    sha256=bgm_sha,
+                ),
+                "audio",
             )
 
         # Derive a project/world style referencing the world's chosen LUT preset
-        default_style = reg.styles["style_anime_cel_v1"]
+        default_style = reg.styles.get("style_anime_cel_v1")
+        default_neg_prompt = (
+            default_style.negative_prompt
+            if default_style is not None
+            else "photorealistic, 3d cgi, plastic skin, extra fingers, distorted face, lowres, watermark"
+        )
         project_slug = project_id.replace("/", "_")
         world_style_id = f"style_{project_slug}"
-        lut_path = default_style.lut_path
-        lut_sha = default_style.sha256
         if self.worldview.lut_preset == "chronolith_35mm_fma":
             custom_lut = assets_root / "styles" / "chronolith_35mm_fma.cube"
-            lut_sha = write_chronolith_35mm_fma_lut(custom_lut, size=17)
+            if custom_lut.exists():
+                lut_sha = compute_sha256_bytes(custom_lut.read_bytes())
+            else:
+                lut_sha = write_chronolith_35mm_fma_lut(custom_lut, size=17)
             lut_path = str(custom_lut)
+        elif default_style is not None:
+            lut_path = default_style.lut_path
+            lut_sha = default_style.sha256
+        else:
+            neutral_lut = assets_root / "styles" / "anime_cel_neutral.cube"
+            if neutral_lut.exists():
+                lut_sha = compute_sha256_bytes(neutral_lut.read_bytes())
+            else:
+                lut_sha = write_neutral_anime_cube_lut(neutral_lut, size=17)
+            lut_path = str(neutral_lut)
 
         world_style = StyleAsset(
             id=world_style_id,
@@ -159,9 +209,9 @@ class WorldBible(BaseModel):
             default_fps=24,
             anime_cadence="on_twos_24fps",
             prompt_prefix=f"masterpiece, {self.worldview.visual_tone}",
-            negative_prompt=f"{default_style.negative_prompt}, {self.worldview.forbidden_elements}",
+            negative_prompt=f"{default_neg_prompt}, {self.worldview.forbidden_elements}",
         )
-        reg.styles[world_style_id] = world_style
+        _register_entry(reg.styles, world_style_id, world_style, "style")
 
         for ch in self.characters:
             lora_file = ch.lora_path or str(
@@ -178,7 +228,7 @@ class WorldBible(BaseModel):
                 prompt_anchor=ch.build_prompt_anchor(),
             )
             c_asset.sha256 = compute_canonical_sha256(c_asset.model_dump(exclude={"sha256"}))
-            reg.characters[ch.character_id] = c_asset
+            _register_entry(reg.characters, ch.character_id, c_asset, "character")
 
         for sc in self.scenes:
             s_asset = SceneAsset(
@@ -190,9 +240,12 @@ class WorldBible(BaseModel):
                 prompt_anchor=sc.environment,
             )
             s_asset.sha256 = compute_canonical_sha256(s_asset.model_dump(exclude={"sha256"}))
-            reg.scenes[sc.scene_id] = s_asset
+            _register_entry(reg.scenes, sc.scene_id, s_asset, "scene")
 
-        reg.save_to_dir(assets_root)
+        if persist_global:
+            reg.save_to_dir(assets_root)
+        if project_snapshot_dir is not None:
+            reg.save_to_dir(project_snapshot_dir)
 
         protagonist_id = self.characters[0].character_id
         antagonist_id = self.characters[1].character_id if len(self.characters) > 1 else protagonist_id
@@ -210,6 +263,7 @@ class WorldBible(BaseModel):
             antagonist_id=antagonist_id,
             primary_scene_id=primary_scene,
             secondary_scene_id=secondary_scene,
+            bgm_asset_id=self.worldview.bgm_preset,
         )
         return reg, brief
 

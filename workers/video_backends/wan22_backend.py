@@ -114,6 +114,10 @@ class Wan22VideoBackend:
 
         full_arr = np.concatenate(chunks, axis=0)[: req.target_frames]
         nf, last_frame_pil = _write_mp4_clip(full_arr, req.out_path, self.native_fps, req.target_frames)
+        if nf != req.target_frames:
+            raise RuntimeError(
+                f"Wan22VideoBackend generated {nf} frames for {req.shot_id}, expected {req.target_frames}"
+            )
         return VideoGenResult(
             shot_id=req.shot_id,
             out_path=req.out_path,
@@ -136,11 +140,16 @@ class Wan22VideoBackend:
 
         bw, bh = reqs[0].width, reqs[0].height
         max_seg = min(r.max_seg_frames for r in reqs)
+        max_target = max(r.target_frames for r in reqs)
         batch_frames = snap_4k_plus_1_frames(
-            max(r.target_frames for r in reqs),
+            max_target,
             min_frames=25,
             max_frames=max_seg,
         )
+        # If any request needs more frames than a single snapped segment can provide,
+        # fall back to multi-segment sequential generation so we never short-deliver frames.
+        if batch_frames < max_target:
+            return [self.generate_clip(r) for r in reqs]
         out_frames = self.pipe(
             image=[r.start_image for r in reqs],
             prompt=[r.prompt for r in reqs],
@@ -156,6 +165,10 @@ class Wan22VideoBackend:
         results: List[VideoGenResult] = []
         for idx, req in enumerate(reqs):
             nf, last_pil = _write_mp4_clip(out_frames[idx], req.out_path, self.native_fps, req.target_frames)
+            if nf != req.target_frames:
+                raise RuntimeError(
+                    f"Wan22VideoBackend batch generated {nf} frames for {req.shot_id}, expected {req.target_frames}"
+                )
             results.append(
                 VideoGenResult(
                     shot_id=req.shot_id,

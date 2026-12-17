@@ -33,6 +33,121 @@ if str(ROOT_DIR) not in sys.path:
 from models.rwkv_video.config import FusionMode, KernelBackend, RWKVVideoConfig, SpatialScanMode, TemporalMode
 
 
+def broadcast_initial_trainable_params(
+    trainable_params: List[Any],
+    *,
+    world_size: int,
+    dist_mod: Any = None,
+) -> None:
+    """Broadcast rank-0 trainable parameters to all ranks BEFORE step 0 and FP32 master creation."""
+    if world_size <= 1 or not trainable_params:
+        return
+    import torch
+
+    if dist_mod is None:
+        import torch.distributed as dist_mod
+    if not dist_mod.is_initialized():
+        return
+    with torch.no_grad():
+        for p in trainable_params:
+            dist_mod.broadcast(p.data, src=0)
+
+
+def sync_all_ranks_bool(
+    flag: bool,
+    *,
+    world_size: int,
+    device: Any,
+    dist_mod: Any = None,
+) -> bool:
+    """Return True iff `flag` is True on ALL distributed ranks."""
+    if world_size <= 1:
+        return bool(flag)
+    import torch
+
+    if dist_mod is None:
+        import torch.distributed as dist_mod
+    if not dist_mod.is_initialized():
+        return bool(flag)
+    t = torch.tensor([1 if flag else 0], device=device, dtype=torch.int32)
+    dist_mod.all_reduce(t, op=dist_mod.ReduceOp.MIN)
+    return bool(int(t.item()) > 0)
+
+
+def decide_paired_cfg_step(
+    use_bridge: bool,
+    vel_w: float,
+    paired_cfg_prob: float,
+    samples: List[Dict[str, Any]],
+    sync_rng: random.Random,
+    *,
+    world_size: int,
+    device: Any,
+    dist_mod: Any = None,
+) -> bool:
+    """Globally agree on whether to run split-backward paired CFG on this step.
+
+    Always consumes exactly one draw from `sync_rng` on every rank so RNG state
+    never diverges across ranks even when some shards lack `neg_prompt_embeds`.
+    """
+    paired_draw = sync_rng.random()
+    local_has_paired = all(("prompt_embeds" in s and "neg_prompt_embeds" in s) for s in samples)
+    global_has_paired = sync_all_ranks_bool(
+        local_has_paired,
+        world_size=world_size,
+        device=device,
+        dist_mod=dist_mod,
+    )
+    return bool(
+        use_bridge
+        and vel_w > 0.0
+        and paired_cfg_prob > 0.0
+        and global_has_paired
+        and paired_draw < paired_cfg_prob
+    )
+
+
+def sync_and_offload_gpu_grads(
+    trainable_params: List[Any],
+    param_owners: List[int],
+    master_map: Dict[int, Any],
+    *,
+    rank: int,
+    world_size: int,
+    use_ddp: bool,
+    device: Any,
+    dist_mod: Any = None,
+) -> None:
+    """Synchronize GPU gradients across ranks in identical order, then offload to CPU FP32 master grads."""
+    import torch
+
+    if world_size > 1 and not use_ddp:
+        if dist_mod is None:
+            import torch.distributed as dist_mod
+        if dist_mod.is_initialized() and trainable_params:
+            grad_mask = torch.tensor(
+                [1 if p.grad is not None else 0 for p in trainable_params],
+                device=device,
+                dtype=torch.int32,
+            )
+            dist_mod.all_reduce(grad_mask, op=dist_mod.ReduceOp.MAX)
+            active_flags = grad_mask.tolist()
+            for idx_p, p in enumerate(trainable_params):
+                if active_flags[idx_p]:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p.data)
+                    dist_mod.all_reduce(p.grad, op=dist_mod.ReduceOp.AVG)
+
+    for idx_p, p in enumerate(trainable_params):
+        if param_owners[idx_p] == rank and p.grad is not None:
+            g_cpu = p.grad.to(device="cpu", dtype=torch.float32)
+            if master_map[idx_p].grad is None:
+                master_map[idx_p].grad = g_cpu
+            else:
+                master_map[idx_p].grad.add_(g_cpu)
+        p.grad = None
+
+
 def compute_layer_alignment_loss(student_h: Any, teacher_h: Any, cosine_weight: float = 0.25) -> Any:
     """Compute MSE + Cosine alignment loss between RWKV-7 student and Attention teacher hidden states."""
     import torch.nn.functional as F
@@ -396,13 +511,17 @@ def main() -> None:
     preloaded_layers: set[int] = set()
     if args.resume_rwkv_checkpoint.strip():
         res_ckpt = Path(args.resume_rwkv_checkpoint).expanduser()
-        preloaded_layers = set(inspect_checkpoint_layer_indices(res_ckpt, target_expert=args.target_expert))
-        load_fused_rwkv_weights(
+        resume_report = load_fused_rwkv_weights(
             student,
             res_ckpt,
             strict=False,
             target_expert=args.target_expert,
+            require_non_empty=True,
         )
+        preloaded_layers = set(resume_report.get("loaded_rwkv_layers") or [])
+        if rank == 0 and resume_report.get("warnings"):
+            for w_msg in resume_report["warnings"]:
+                print(f"[WARN] Resume checkpoint: {w_msg}")
 
     pinned_layers: set[int] = set()
     if args.pinned_alpha_checkpoint.strip():
@@ -487,6 +606,8 @@ def main() -> None:
         + pin_ctrl_decay_params
         + pin_ctrl_nodecay_params
     )
+    # Synchronize rank-0 initial weights BEFORE sharding FP32 master weights or running step 0
+    broadcast_initial_trainable_params(trainable_params, world_size=world_size, dist_mod=dist)
     ctrl_lr = float(args.lr) * max(1.0, float(args.ctrl_lr_mult))
     pin_mult = 0.35
     param_groups = [
@@ -563,7 +684,12 @@ def main() -> None:
     rank_rng = random.Random(2026 + rank * 97)
     shape_buckets: Dict[Any, List[int]] = {}
     for idx_r, r_meta in enumerate(shard_rows):
-        s_key = (int(r_meta.get("num_frames", 0)), int(r_meta.get("height", 0)), int(r_meta.get("width", 0)))
+        s_key = (
+            int(r_meta.get("num_frames", 0)),
+            int(r_meta.get("height", 0)),
+            int(r_meta.get("width", 0)),
+            int(r_meta.get("prefix_latent_frames", 0)),
+        )
         shape_buckets.setdefault(s_key, []).append(idx_r)
 
     def _build_synced_step_batches() -> List[List[int]]:
@@ -654,16 +780,28 @@ def main() -> None:
             else None
         )
 
-        has_true_prefix = all(
-            ("prefix_latent" in s and "prefix_cond_latent" in s and "prefix_first_frame_latent" in s)
-            for s in samples
+        has_true_prefix = bool(
+            samples
+            and all(
+                ("prefix_latent" in s and "prefix_cond_latent" in s and "prefix_first_frame_latent" in s)
+                for s in samples
+            )
+            and len({tuple(s["prefix_latent"].shape) for s in samples}) == 1
+            and len({tuple(s["prefix_cond_latent"].shape) for s in samples}) == 1
+            and len({tuple(s["prefix_first_frame_latent"].shape) for s in samples}) == 1
         )
         split_draw = sync_rng.random()
+        can_state_split = sync_all_ranks_bool(
+            bool(has_true_prefix or lat_b.shape[2] >= 4),
+            world_size=world_size,
+            device=device,
+            dist_mod=dist,
+        )
         do_state_split = (
             rwkv_cfg.enable_temporal_state_passing
             and args.stage == "flow"
             and eff_state_pass_prob > 0.0
-            and (has_true_prefix or lat_b.shape[2] >= 4)
+            and can_state_split
             and split_draw < eff_state_pass_prob
         )
         if do_state_split:
@@ -773,18 +911,16 @@ def main() -> None:
         opt.zero_grad(set_to_none=True)
 
         def _sync_and_offload_gpu_grads() -> None:
-            if world_size > 1 and dist.is_initialized() and not use_ddp:
-                for p in trainable_params:
-                    if p.grad is not None:
-                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
-            for idx_p, p in enumerate(trainable_params):
-                if param_owners[idx_p] == rank and p.grad is not None:
-                    g_cpu = p.grad.to(device="cpu", dtype=torch.float32)
-                    if master_map[idx_p].grad is None:
-                        master_map[idx_p].grad = g_cpu
-                    else:
-                        master_map[idx_p].grad.add_(g_cpu)
-                p.grad = None
+            sync_and_offload_gpu_grads(
+                trainable_params,
+                param_owners,
+                master_map,
+                rank=rank,
+                world_size=world_size,
+                use_ddp=use_ddp,
+                device=device,
+                dist_mod=dist,
+            )
 
         if args.stage == "align":
             # Immediate Layer-wise Backward: frees each layer's 4-8GB WKV7 `schk` before the next block runs!
@@ -819,12 +955,15 @@ def main() -> None:
                 pinned_min_alpha=0.85,
             )
 
-            do_paired_cfg = (
-                use_bridge
-                and vel_w > 0.0
-                and args.paired_cfg_prob > 0.0
-                and all(("prompt_embeds" in s and "neg_prompt_embeds" in s) for s in samples)
-                and sync_rng.random() < args.paired_cfg_prob
+            do_paired_cfg = decide_paired_cfg_step(
+                use_bridge=use_bridge,
+                vel_w=vel_w,
+                paired_cfg_prob=float(args.paired_cfg_prob),
+                samples=samples,
+                sync_rng=sync_rng,
+                world_size=world_size,
+                device=device,
+                dist_mod=dist,
             )
 
             if do_paired_cfg:
@@ -998,6 +1137,7 @@ def main() -> None:
             out_dir,
             expert_prefix=expert_pref,
             merge_existing=has_dual_moe,
+            include_all_trainable=bool(args.unfreeze_all),
         )
         metrics = {
             "stage": args.stage,

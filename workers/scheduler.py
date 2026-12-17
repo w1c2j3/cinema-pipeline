@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -31,6 +32,28 @@ class RenderJobResult:
     artifact_path: str
     render_hash: str
     elapsed_ms: int
+    source_fps: Optional[int] = None
+    source_width: Optional[int] = None
+    source_height: Optional[int] = None
+    source_frame_count: Optional[int] = None
+    video_backend: Optional[str] = None
+    rwkv_checkpoint: Optional[str] = None
+    artifact_fingerprint: Optional[str] = None
+    video_prompt: Optional[str] = None
+    video_negative_prompt: Optional[str] = None
+
+
+def is_better_qc_report(cand_qc: QCReport, best_qc: Optional[QCReport]) -> bool:
+    """Return True if `cand_qc` should replace `best_qc`.
+
+    Always prefers a passing report over a failing one regardless of raw score;
+    within the same pass/fail status, prefers strictly higher score.
+    """
+    if best_qc is None:
+        return True
+    if cand_qc.passed != best_qc.passed:
+        return bool(cand_qc.passed)
+    return cand_qc.score > best_qc.score
 
 
 @dataclass
@@ -171,7 +194,14 @@ def render_storyboard_stage(
                     precision=route.precision,
                 )
 
+                best_attempt_dir: Optional[Path] = None
+                attempts_root = stage_dir / ".attempts" / shot.shot_id
+                attempts_run = 0
+
                 for attempt in range(1, max_attempts + 1):
+                    attempts_run = attempt
+                    attempt_dir = attempts_root / f"a{attempt}"
+                    attempt_dir.mkdir(parents=True, exist_ok=True)
                     resp = client.render_shot(
                         logical_device_id=logical_id,
                         shot_id=shot.shot_id,
@@ -189,7 +219,7 @@ def render_storyboard_stage(
                         steps=route.steps,
                         cfg_scale=cfg_scale,
                         precision=route.precision,
-                        output_dir=str(stage_dir),
+                        output_dir=str(attempt_dir),
                     )
 
                     rgb_bytes = b""
@@ -225,8 +255,9 @@ def render_storyboard_stage(
                         render_hash=rhash,
                         elapsed_ms=resp.elapsed_ms,
                     )
-                    if best_result is None or qc_rep.score >= best_result.qc_report.score:
+                    if is_better_qc_report(qc_rep, best_result.qc_report if best_result else None):
                         best_result = candidate
+                        best_attempt_dir = attempt_dir
 
                     if qc_rep.passed:
                         break
@@ -236,6 +267,18 @@ def render_storyboard_stage(
                     cfg_scale = min(12.0, cfg_scale + 0.35)
 
                 assert best_result is not None
+                best_result.attempts = attempts_run
+                # Publish ONLY the winning attempt's files to canonical stage_dir so disk & report always match
+                if best_attempt_dir is not None and best_attempt_dir.exists():
+                    src_art = Path(best_result.artifact_path)
+                    if src_art.exists():
+                        dst_art = stage_dir / src_art.name
+                        shutil.copy2(src_art, dst_art)
+                        best_result.artifact_path = str(dst_art)
+                    for sidecar in best_attempt_dir.iterdir():
+                        if sidecar.is_file() and sidecar.name != src_art.name:
+                            shutil.copy2(sidecar, stage_dir / sidecar.name)
+                shutil.rmtree(attempts_root, ignore_errors=True)
                 with results_lock:
                     results_map[shot.shot_id] = best_result
                     active_cache_updates[shot.shot_id] = {

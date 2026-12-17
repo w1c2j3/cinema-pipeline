@@ -237,25 +237,68 @@ class Storyboard(BaseModel):
                 f"style_asset_id '{self.project_meta.style_asset_id}' missing from asset_registry.styles"
             )
 
-        cue_map = {c.cue_id: c for c in self.audio_timeline.dialogue_cues}
+        total_ms = self.audio_timeline.total_duration_ms
+        cue_map: Dict[str, DialogueCue] = {}
         for cue in self.audio_timeline.dialogue_cues:
+            if cue.cue_id in cue_map:
+                raise ValueError(f"Duplicate DialogueCue cue_id '{cue.cue_id}'")
+            cue_map[cue.cue_id] = cue
             if cue.speaker_character_id not in reg.characters:
                 raise ValueError(
                     f"DialogueCue '{cue.cue_id}' references unknown speaker '{cue.speaker_character_id}'"
                 )
+            if cue.end_ms <= cue.start_ms:
+                raise ValueError(
+                    f"DialogueCue '{cue.cue_id}': end_ms ({cue.end_ms}) must be > start_ms ({cue.start_ms})"
+                )
+            if cue.end_ms > total_ms:
+                raise ValueError(
+                    f"DialogueCue '{cue.cue_id}': end_ms ({cue.end_ms}) exceeds total_duration_ms ({total_ms})"
+                )
+
+        for track_label, audio_cues in (
+            ("BgmCue", self.audio_timeline.bgm_cues),
+            ("SfxCue", self.audio_timeline.sfx_cues),
+        ):
+            for ac in audio_cues:
+                if ac.end_ms <= ac.start_ms:
+                    raise ValueError(
+                        f"{track_label} '{ac.cue_id}': end_ms ({ac.end_ms}) must be > start_ms ({ac.start_ms})"
+                    )
+                if ac.end_ms > total_ms:
+                    raise ValueError(
+                        f"{track_label} '{ac.cue_id}': end_ms ({ac.end_ms}) exceeds total_duration_ms ({total_ms})"
+                    )
 
         seen_shot_ids = set()
-        for shot in self.shots:
+        seen_indices = set()
+        prev_index: Optional[int] = None
+        expected_start_ms = 0
+        for pos, shot in enumerate(self.shots):
             if shot.shot_id in seen_shot_ids:
                 raise ValueError(f"Duplicate shot_id '{shot.shot_id}'")
             seen_shot_ids.add(shot.shot_id)
+
+            if shot.index in seen_indices:
+                raise ValueError(f"Duplicate shot index {shot.index} on shot '{shot.shot_id}'")
+            seen_indices.add(shot.index)
+            if prev_index is not None and shot.index <= prev_index:
+                raise ValueError(
+                    f"Shot '{shot.shot_id}' index ({shot.index}) must be strictly increasing (> {prev_index})"
+                )
+            prev_index = shot.index
 
             if shot.scene_asset_id not in reg.scenes:
                 raise ValueError(
                     f"Shot '{shot.shot_id}' references unknown scene_asset_id '{shot.scene_asset_id}'"
                 )
 
-            # 2. Audio-First timing invariants
+            # 2. Audio-First contiguous sequential timeline invariants
+            if shot.start_ms != expected_start_ms:
+                raise ValueError(
+                    f"Shot '{shot.shot_id}' at position {pos} has start_ms={shot.start_ms}, "
+                    f"expected contiguous start_ms={expected_start_ms}"
+                )
             if shot.end_ms <= shot.start_ms:
                 raise ValueError(
                     f"Shot '{shot.shot_id}': end_ms ({shot.end_ms}) must be > start_ms ({shot.start_ms})"
@@ -271,6 +314,7 @@ class Storyboard(BaseModel):
                     f"Shot '{shot.shot_id}': frame_count ({shot.frame_count}) diverges from "
                     f"expected {expected_frames} at {fps}fps for {shot.duration_ms}ms"
                 )
+            expected_start_ms = shot.end_ms
 
             for actor in shot.actors:
                 if actor.character_id not in reg.characters:
@@ -283,12 +327,23 @@ class Storyboard(BaseModel):
                             f"Shot '{shot.shot_id}' references unknown dialogue_cue_id '{cue_id}'"
                         )
                     cue = cue_map[cue_id]
+                    if cue.speaker_character_id != actor.character_id:
+                        raise ValueError(
+                            f"Shot '{shot.shot_id}': actor '{actor.character_id}' bound to dialogue cue "
+                            f"'{cue_id}' spoken by '{cue.speaker_character_id}'"
+                        )
                     # Cue must overlap the shot interval
                     if cue.end_ms <= shot.start_ms or cue.start_ms >= shot.end_ms:
                         raise ValueError(
                             f"Shot '{shot.shot_id}' [{shot.start_ms},{shot.end_ms}] does not overlap "
                             f"bound dialogue cue '{cue_id}' [{cue.start_ms},{cue.end_ms}]"
                         )
+
+        if expected_start_ms != total_ms:
+            raise ValueError(
+                f"Storyboard shots end at {expected_start_ms}ms, which does not match "
+                f"audio_timeline.total_duration_ms ({total_ms}ms)"
+            )
 
         return self
 

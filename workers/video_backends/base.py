@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -20,10 +21,21 @@ class VideoBackendKind(str, Enum):
 
 
 def snap_4k_plus_1_frames(raw_frames: int, min_frames: int = 25, max_frames: int = 81) -> int:
-    """Snap frame count to 4*k + 1 required by 4x temporal 3D Causal VAE (AutoencoderKLWan)."""
-    clamped = max(min_frames, min(max_frames, raw_frames))
-    k = max(1, round((clamped - 1) / 4))
-    return 4 * k + 1
+    """Snap frame count UP to 4*k + 1 within `[min_frames, max_frames]` for 4x temporal 3D Causal VAE.
+
+    Rounding up avoids under-generating frames in batch mode and avoids triggering an extra
+    25-frame segment just to cover 1-2 remaining frames in single-shot mode.
+    """
+    min_4k1 = 4 * max(1, math.ceil((min_frames - 1) / 4)) + 1
+    max_4k1 = 4 * max(1, (max_frames - 1) // 4) + 1
+    if max_4k1 < min_4k1:
+        max_4k1 = min_4k1
+    if raw_frames <= min_4k1:
+        return min_4k1
+    if raw_frames >= max_4k1:
+        return max_4k1
+    k = math.ceil((raw_frames - 1) / 4)
+    return min(max_4k1, 4 * k + 1)
 
 
 @dataclass

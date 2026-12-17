@@ -35,18 +35,20 @@ from workers.ipc_client import EngineIpcClient, EngineProcessManager
 from workers.model_loader import detect_image_pipeline_kind
 
 
-def _run_torchrun_4gpu(cmd: list[str], base_env: dict[str, str]) -> tuple[str, dict]:
-    """Run 4-GPU torchrun DDP; if PCIe NCCL P2P stalls/errors, fall back cleanly to NCCL_P2P_DISABLE=1."""
+def _run_torchrun_4gpu(cmd: list[str], base_env: dict[str, str], *, is_rocm: bool = False) -> tuple[str, dict]:
+    """Run multi-GPU torchrun DDP (CUDA NCCL or AMD ROCm RCCL); fall back cleanly if P2P stalls/errors."""
     env1 = base_env.copy()
     env1.setdefault("NCCL_IB_DISABLE", "1")
     proc = subprocess.run(cmd, env=env1)
     if proc.returncode == 0:
-        return "nccl_default", {}
+        return ("rccl_default" if is_rocm else "nccl_default"), {}
     env2 = base_env.copy()
     env2["NCCL_IB_DISABLE"] = "1"
     env2["NCCL_P2P_DISABLE"] = "1"
+    if is_rocm:
+        env2.setdefault("HSA_FORCE_FINE_GRAIN_PCIE", "1")
     subprocess.run(cmd, env=env2, check=True)
-    return "nccl_p2p_disabled", {}
+    return ("rccl_p2p_disabled" if is_rocm else "nccl_p2p_disabled"), {}
 
 
 def main() -> None:
@@ -104,13 +106,19 @@ def main() -> None:
 
     import torch
 
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    active_profile = BackendProfile.ROCM_MI250_8GCD_BF16 if is_rocm else BackendProfile.CUDA_PRO6000_4X
     selected_gpu_ids = select_available_gpu_ids(args.gpu_ids, min_free_gb=40.0)
     if not selected_gpu_ids:
         raise RuntimeError("No CUDA/ROCm GPUs detected")
     num_gpus = len(selected_gpu_ids)
     child_env = os.environ.copy()
-    if "CUDA_VISIBLE_DEVICES" not in os.environ:
-        child_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected_gpu_ids)
+    if is_rocm:
+        if "HIP_VISIBLE_DEVICES" not in os.environ and "ROCR_VISIBLE_DEVICES" not in os.environ:
+            child_env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected_gpu_ids)
+    else:
+        if "CUDA_VISIBLE_DEVICES" not in os.environ:
+            child_env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected_gpu_ids)
 
     args.image_model = str(Path(args.image_model).expanduser())
     args.video_model = str(Path(args.video_model).expanduser())
@@ -133,6 +141,7 @@ def main() -> None:
         assets_dir=assets_dir,
         project_id=args.project_id,
         title=args.title,
+        project_snapshot_dir=proj_dir,
     )
     style_id = f"style_{args.project_id.replace('/', '_')}"
     if args.script_md:
@@ -149,7 +158,7 @@ def main() -> None:
             project_dir=proj_dir,
             style_asset_id=style_id,
             fps=24,
-            backend_profile=BackendProfile.CUDA_PRO6000_4X,
+            backend_profile=active_profile,
             tts_provider=EdgeTTSProvider(),
             bgm_asset_id=world.worldview.bgm_preset,
         )
@@ -160,8 +169,9 @@ def main() -> None:
             project_dir=proj_dir,
             style_asset_id=style_id,
             fps=24,
-            backend_profile=BackendProfile.CUDA_PRO6000_4X,
+            backend_profile=active_profile,
             tts_provider=EdgeTTSProvider(),
+            bgm_asset_id=world.worldview.bgm_preset,
         )
     storyboard.save_json(proj_dir / "storyboard.json")
 
@@ -241,7 +251,7 @@ def main() -> None:
             if args.init_from_config:
                 train_cmd.append("--init-from-config")
 
-            nccl_mode, _ = _run_torchrun_4gpu(train_cmd, child_env)
+            nccl_mode, _ = _run_torchrun_4gpu(train_cmd, child_env, is_rocm=is_rocm)
             c_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
             c_metrics["nccl_mode"] = nccl_mode
             lora_train_metrics[cid] = c_metrics
@@ -359,12 +369,19 @@ def main() -> None:
                 keep_image_model_resident=args.keep_resident,
                 gpu_ids=selected_gpu_ids,
             )
+            failed_final_shots = [
+                r.shot_id
+                for r in final_summary.results
+                if (not r.qc_report.passed or r.needs_human_review)
+            ]
             final_post = master_project_video(
                 storyboard=storyboard,
                 run_summary=final_summary,
                 project_dir=proj_dir,
                 stage=RenderStage.FINAL,
                 execute_ffmpeg=True,
+                allow_failed_qc=bool(failed_final_shots),
+                raise_on_failure=True,
             )
             final_post_dict = final_post.model_dump(mode="json")
 
@@ -373,13 +390,15 @@ def main() -> None:
                 run_summary=final_summary,
                 out_dir=proj_dir / "rwkv_datalake",
                 source_model=args.video_model,
+                verify_media=True,
             )
 
-            clip_paths = [r.artifact_path for r in final_summary.results]
             wan_ds_jsonl = build_wan22_video_dataset(
                 storyboard=storyboard,
-                clip_paths=clip_paths,
+                clip_paths=[r.artifact_path for r in final_summary.results],
                 out_dir=proj_dir / "training" / "wan22_dataset",
+                run_summary=final_summary,
+                require_existing=True,
             )
 
             if args.wan_lora_steps > 0 and not args.skip_wan_lora and args.video_backend == "wan22":
@@ -410,7 +429,7 @@ def main() -> None:
                 ]
                 if args.init_from_config:
                     wan_cmd.append("--init-from-config")
-                _run_torchrun_4gpu(wan_cmd, child_env)
+                _run_torchrun_4gpu(wan_cmd, child_env, is_rocm=is_rocm)
                 wan_train_metrics = json.loads(wan_metrics_out.read_text(encoding="utf-8"))
 
     total_wall_sec = round(time.perf_counter() - t_total0, 2)

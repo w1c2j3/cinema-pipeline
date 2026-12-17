@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -111,30 +111,114 @@ def build_character_lora_dataset(
     return manifest
 
 
+from qc_and_post.media_probe import VIDEO_EXTENSIONS, probe_media_file
+
+
+def _probe_video_media_info(path: Path) -> Optional[Dict[str, Any]]:
+    """Probe raw video clip via unified `probe_media_file`; return None unless strictly valid."""
+    res = probe_media_file(path, is_video=True)
+    if not res.is_valid:
+        return None
+    return {
+        "fps": int(round(res.fps)) if (res.fps and res.fps > 0) else None,
+        "width": res.width,
+        "height": res.height,
+        "frame_count": res.frame_count,
+        "duration_sec": res.duration_sec,
+        "file_fingerprint": res.file_fingerprint,
+    }
+
+
 def build_wan22_video_dataset(
     storyboard: Storyboard,
-    clip_paths: List[Path | str],
+    clip_paths: List[Path | str] | Dict[str, Path | str],
     out_dir: Path | str,
+    *,
+    run_summary: Optional[StageRunSummary] = None,
+    require_existing: bool = False,
 ) -> Path:
-    """Export `train.jsonl` compatible with Wan 2.2 High-Noise / Low-Noise LoRA trainers."""
+    """Export `train.jsonl` compatible with Wan 2.2 High-Noise / Low-Noise LoRA trainers.
+
+    When `run_summary` is provided, matches clips strictly by `shot_id`, excludes QC-failed
+    or non-video (e.g. fallback PNG) artifacts, and never misaligns prompts with clips.
+    """
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     jsonl_path = root / "train.jsonl"
 
+    video_exts = VIDEO_EXTENSIONS
     rows: List[str] = []
-    for shot, clip in zip(storyboard.shots, clip_paths):
-        expert = "high_noise" if shot.shot_type.value == "action" else "low_noise"
-        sample = Wan22VideoSample(
-            video=str(Path(clip).resolve()),
-            prompt=f"{shot.prompt}, {shot.camera.movement} camera motion",
-            fps=storyboard.project_meta.fps,
-            seconds=round(shot.duration_ms / 1000.0, 2),
-            resolution=f"{storyboard.project_meta.width}x{storyboard.project_meta.height}",
-            expert_target=expert,
-        )
-        rows.append(sample.model_dump_json())
 
-    jsonl_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    if run_summary is not None:
+        res_by_id = {r.shot_id: r for r in run_summary.results}
+        for shot in storyboard.shots:
+            res = res_by_id.get(shot.shot_id)
+            if res is None or not res.qc_report.passed or res.needs_human_review:
+                continue
+            clip_p = Path(res.artifact_path)
+            if clip_p.suffix.lower() not in video_exts:
+                continue
+            probed = _probe_video_media_info(clip_p)
+            if require_existing and probed is None:
+                continue
+            if clip_p.exists() and probed is None:
+                # Reject unreadable/corrupt/truncated video files even when require_existing=False
+                continue
+            src_fps = (
+                (probed["fps"] if probed and probed.get("fps") else None)
+                or res.source_fps
+                or storyboard.project_meta.fps
+            )
+            src_w = (probed["width"] if probed and probed.get("width") else None) or res.source_width or storyboard.project_meta.width
+            src_h = (probed["height"] if probed and probed.get("height") else None) or res.source_height or storyboard.project_meta.height
+            expert = "high_noise" if shot.shot_type.value == "action" else "low_noise"
+            sample = Wan22VideoSample(
+                video=str(clip_p.resolve()),
+                prompt=res.video_prompt or f"{shot.prompt}, {shot.camera.movement} camera motion",
+                fps=int(src_fps),
+                seconds=round(shot.duration_ms / 1000.0, 2),
+                resolution=f"{int(src_w)}x{int(src_h)}",
+                expert_target=expert,
+            )
+            rows.append(sample.model_dump_json())
+    elif isinstance(clip_paths, dict):
+        for shot in storyboard.shots:
+            if shot.shot_id not in clip_paths:
+                continue
+            clip_p = Path(clip_paths[shot.shot_id])
+            if clip_p.suffix.lower() not in video_exts:
+                continue
+            if require_existing and _probe_video_media_info(clip_p) is None:
+                continue
+            expert = "high_noise" if shot.shot_type.value == "action" else "low_noise"
+            sample = Wan22VideoSample(
+                video=str(clip_p.resolve()),
+                prompt=f"{shot.prompt}, {shot.camera.movement} camera motion",
+                fps=storyboard.project_meta.fps,
+                seconds=round(shot.duration_ms / 1000.0, 2),
+                resolution=f"{storyboard.project_meta.width}x{storyboard.project_meta.height}",
+                expert_target=expert,
+            )
+            rows.append(sample.model_dump_json())
+    else:
+        for shot, clip in zip(storyboard.shots, clip_paths):
+            clip_p = Path(clip)
+            if clip_p.suffix.lower() not in video_exts:
+                continue
+            if require_existing and _probe_video_media_info(clip_p) is None:
+                continue
+            expert = "high_noise" if shot.shot_type.value == "action" else "low_noise"
+            sample = Wan22VideoSample(
+                video=str(clip_p.resolve()),
+                prompt=f"{shot.prompt}, {shot.camera.movement} camera motion",
+                fps=storyboard.project_meta.fps,
+                seconds=round(shot.duration_ms / 1000.0, 2),
+                resolution=f"{storyboard.project_meta.width}x{storyboard.project_meta.height}",
+                expert_target=expert,
+            )
+            rows.append(sample.model_dump_json())
+
+    jsonl_path.write_text(("\n".join(rows) + "\n") if rows else "", encoding="utf-8")
     return jsonl_path
 
 
@@ -143,8 +227,14 @@ def export_rwkv_datalake_manifest(
     run_summary: StageRunSummary,
     out_dir: Path | str,
     source_model: str = "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    *,
+    verify_media: bool = False,
 ) -> Path:
-    """Export QC-passed shots as an RWKV Data Flywheel manifest for future 3D-VAE / distillation training."""
+    """Export QC-passed shots as an RWKV Data Flywheel manifest for future 3D-VAE / distillation training.
+
+    Uses unified `probe_media_file` when `verify_media=True` (rejecting missing, empty, or
+    undecodable files) and prefers the exact prompt recorded during rendering when available.
+    """
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / "manifest.jsonl"
@@ -152,32 +242,53 @@ def export_rwkv_datalake_manifest(
     by_shot = {s.shot_id: s for s in storyboard.shots}
     cue_by_id = {c.cue_id: c for c in storyboard.audio_timeline.dialogue_cues}
     style_obj = storyboard.asset_registry.styles.get(storyboard.project_meta.style_asset_id)
-    style_prefix = getattr(style_obj, "base_prompt_prefix", "") if style_obj else ""
+    style_prefix = getattr(style_obj, "prompt_prefix", "") or getattr(style_obj, "base_prompt_prefix", "") if style_obj else ""
     style_desc = (
         style_prefix.strip()
         if style_prefix.strip()
         else "cinematic stylized 3D anime cutscene render, lineless PBR shaders, coherent lighting"
     )
-    video_neg = (
+    default_video_neg = (
         "blinding light, flashing, exposure flicker, lens flare, glowing particles, sparks, "
         "morphing, distorted face, static frozen image, slideshow, watermark, blurry"
     )
     rows: List[str] = []
 
     for res in run_summary.results:
-        if not res.qc_report.passed:
+        if not res.qc_report.passed or res.needs_human_review:
             continue
         shot = by_shot.get(res.shot_id)
         if shot is None:
             continue
+        artifact = Path(res.artifact_path)
+        is_vid = artifact.suffix.lower() in VIDEO_EXTENSIONS
+        probe_res = probe_media_file(artifact, is_video=is_vid)
+        if verify_media and not probe_res.is_valid:
+            # Strict mode rejects missing, empty, undecodable, or unverified artifacts
+            continue
+        if not verify_media and artifact.exists() and not probe_res.is_valid:
+            # Even in non-strict metadata mode, never admit an existing empty/corrupt file
+            continue
+        probed = (
+            {
+                "fps": int(round(probe_res.fps)) if (probe_res.fps and probe_res.fps > 0) else None,
+                "width": probe_res.width,
+                "height": probe_res.height,
+                "frame_count": probe_res.frame_count,
+            }
+            if probe_res.is_valid
+            else None
+        )
+
         dialogue_texts = []
         for actor in shot.actors:
             for cid in actor.dialogue_cue_ids:
                 if cid in cue_by_id:
                     dialogue_texts.append(cue_by_id[cid].text)
-        artifact = Path(res.artifact_path)
         keyframe_png = artifact.parent / f"{shot.shot_id}_keyframe.png"
-        if shot.motion_prompt and shot.motion_prompt.strip():
+        if res.video_prompt and res.video_prompt.strip():
+            vid_prompt = res.video_prompt.strip()
+        elif shot.motion_prompt and shot.motion_prompt.strip():
             vid_prompt = f"{shot.motion_prompt.strip()}, consistent lighting, steady exposure, no flicker, no glare"
         else:
             vid_prompt = (
@@ -185,6 +296,34 @@ def export_rwkv_datalake_manifest(
                 "natural subtle character movement and blinking, consistent lighting, "
                 "steady exposure, no flicker, no glare"
             )
+        vid_neg = (res.video_negative_prompt or "").strip() or default_video_neg
+
+        # Resolve true raw source clip parameters vs project delivery parameters
+        src_fps = (
+            (probed["fps"] if probed and probed.get("fps") else None)
+            or res.source_fps
+            or (
+                int(round(res.qc_report.metrics["native_fps"]))
+                if res.qc_report.metrics.get("native_fps", 0.0) > 0
+                else None
+            )
+            or storyboard.project_meta.fps
+        )
+        src_w = (probed["width"] if probed and probed.get("width") else None) or res.source_width or storyboard.project_meta.width
+        src_h = (probed["height"] if probed and probed.get("height") else None) or res.source_height or storyboard.project_meta.height
+        src_frames = (
+            (probed["frame_count"] if probed and probed.get("frame_count") else None)
+            or res.source_frame_count
+            or (
+                int(round(res.qc_report.metrics["total_frames"]))
+                if res.qc_report.metrics.get("total_frames", 0.0) > 0
+                else None
+            )
+            or shot.frame_count
+        )
+        src_res_str = f"{int(src_w)}x{int(src_h)}"
+        delivery_res_str = f"{storyboard.project_meta.width}x{storyboard.project_meta.height}"
+
         record = {
             "project_id": storyboard.project_meta.project_id,
             "shot_id": shot.shot_id,
@@ -195,20 +334,30 @@ def export_rwkv_datalake_manifest(
             "motion_prompt": shot.motion_prompt,
             "video_prompt": vid_prompt,
             "negative_prompt": shot.negative_prompt,
-            "video_negative_prompt": video_neg,
+            "video_negative_prompt": vid_neg,
             "camera": shot.camera.model_dump(mode="json"),
             "actor_ids": [a.character_id for a in shot.actors],
             "dialogue_text": " ".join(dialogue_texts) if dialogue_texts else None,
             "duration_ms": shot.duration_ms,
-            "frame_count": shot.frame_count,
-            "fps": storyboard.project_meta.fps,
-            "resolution": f"{storyboard.project_meta.width}x{storyboard.project_meta.height}",
+            # Raw source clip parameters (used by pre-encoders & bucketed trainers)
+            "frame_count": int(src_frames),
+            "fps": int(src_fps),
+            "resolution": src_res_str,
+            "source_frame_count": int(src_frames),
+            "source_fps": int(src_fps),
+            "source_resolution": src_res_str,
+            # Project delivery parameters
+            "delivery_frame_count": shot.frame_count,
+            "delivery_fps": storyboard.project_meta.fps,
+            "delivery_resolution": delivery_res_str,
             "keyframe_path": str(keyframe_png),
             "clip_path": str(artifact),
             "qc_passed": res.qc_report.passed,
             "qc_score": res.qc_report.score,
             "qc_metrics": res.qc_report.metrics,
-            "source_model": source_model,
+            "source_model": res.model_id or source_model,
+            "video_backend": res.video_backend or "unknown",
+            "rwkv_checkpoint": res.rwkv_checkpoint,
             "ready_for_rwkv_vae_encode": True,
         }
         rows.append(json.dumps(record, ensure_ascii=False))

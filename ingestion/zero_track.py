@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import List, Optional, Protocol
 
@@ -33,6 +34,7 @@ class CreativeBrief(BaseModel):
     antagonist_id: str = Field(default="char_ren")
     primary_scene_id: str = Field(default="scene_neon_rooftop")
     secondary_scene_id: str = Field(default="scene_shrine_alley")
+    bgm_asset_id: Optional[str] = Field(default=None)
 
 
 class StoryLLMProvider(Protocol):
@@ -122,7 +124,95 @@ class DeterministicAnimeStoryPlanner:
                 camera=CameraSpec(shot_size="medium_shot", movement="orbit_subtle", focal_length_mm=35),
             ),
         ]
-        return template
+        def _est_beat_ms(b: PlannedBeat) -> int:
+            if b.dialogue_text and b.dialogue_text.strip():
+                # Matches OfflineSyntheticTTSProvider (~180ms/char) + 450ms pre/post dialogue padding
+                speech_ms = max(900, min(6500, len(b.dialogue_text.strip()) * 180))
+                return max(b.min_duration_ms, speech_ms + 450)
+            return b.min_duration_ms
+
+        target_ms = int(brief.target_duration_sec) * 1000
+        # Default 16s showcase (15-20s) preserves the classic 6-beat 4-shot-type arc
+        if 15000 <= target_ms <= 20000:
+            return template
+
+        if target_ms < 15000:
+            # Compact budget: pick beats whose estimated audio-first duration fits `target_ms`
+            chosen: List[PlannedBeat] = []
+            acc_ms = 0
+            for b in template:
+                est = _est_beat_ms(b)
+                if not b.dialogue_text:
+                    est = max(1500, min(est, max(1500, target_ms // 3)))
+                    b = dc_replace(b, min_duration_ms=est)
+                if len(chosen) >= 2 and acc_ms + est > target_ms:
+                    break
+                chosen.append(b)
+                acc_ms += est
+            # Top up silent beats slightly if significantly under budget
+            if acc_ms < target_ms - 500:
+                silent_idxs = [i for i, cb in enumerate(chosen) if not cb.dialogue_text]
+                if silent_idxs:
+                    extra_each = (target_ms - acc_ms) // len(silent_idxs)
+                    for i in silent_idxs:
+                        chosen[i] = dc_replace(chosen[i], min_duration_ms=chosen[i].min_duration_ms + extra_each)
+            return chosen
+
+        # Long-form budget (> 20s, e.g. 22s, 23s, 60s, 120s, 600s):
+        # Expand middle cycles using audio-first estimated durations so total stays close to `target_ms`.
+        first_b = template[0]
+        climax_base = template[-1]
+        expanded: List[PlannedBeat] = [first_b]
+        acc_ms = _est_beat_ms(first_b) + _est_beat_ms(climax_base)
+        middle_cycle = template[1:-1]
+        cycle_idx = 0
+        beat_counter = 2
+
+        while acc_ms < target_ms:
+            added_any = False
+            for base_b in middle_cycle:
+                est = _est_beat_ms(base_b)
+                if acc_ms + est > target_ms + 1200:
+                    continue
+                if cycle_idx == 0:
+                    b_copy = dc_replace(base_b)
+                else:
+                    b_copy = dc_replace(
+                        base_b,
+                        shot_id=f"{base_b.shot_id}_c{cycle_idx:02d}",
+                        source_ref=ShotSourceRef(
+                            track=SourceTrack.ZERO_TO_VIDEO,
+                            beat_index=beat_counter,
+                            idea_seed=brief.idea[:64],
+                        ),
+                    )
+                expanded.append(b_copy)
+                acc_ms += est
+                beat_counter += 1
+                added_any = True
+            if not added_any:
+                break
+            cycle_idx += 1
+
+        # Fine-tune remaining gap (< 1 beat) by adjusting silent beats
+        rem_ms = target_ms - acc_ms
+        if rem_ms > 400:
+            silent_idxs = [i for i, cb in enumerate(expanded) if not cb.dialogue_text]
+            if silent_idxs:
+                add_each = rem_ms // len(silent_idxs)
+                for i in silent_idxs:
+                    expanded[i] = dc_replace(expanded[i], min_duration_ms=expanded[i].min_duration_ms + add_each)
+
+        climax = dc_replace(
+            climax_base,
+            source_ref=ShotSourceRef(
+                track=SourceTrack.ZERO_TO_VIDEO,
+                beat_index=beat_counter,
+                idea_seed=brief.idea[:64],
+            ),
+        )
+        expanded.append(climax)
+        return expanded
 
 
 def _ensure_brief_assets(brief: CreativeBrief, registry: AssetRegistry) -> AssetRegistry:
@@ -161,6 +251,7 @@ def compile_zero_to_storyboard(
     backend_profile: BackendProfile = BackendProfile.ROCM_MI250_8GCD_BF16,
     story_planner: Optional[StoryLLMProvider] = None,
     tts_provider: Optional[TTSProvider] = None,
+    bgm_asset_id: Optional[str] = None,
 ) -> Storyboard:
     """Compile a raw creative brief from scratch into a validated Storyboard."""
     proj_root = Path(project_dir)
@@ -171,6 +262,7 @@ def compile_zero_to_storyboard(
     is_vertical = "vertical" in brief.target_platform.lower() or "9_16" in brief.target_platform
     width, height = (1080, 1920) if is_vertical else (1920, 1080)
 
+    resolved_bgm = bgm_asset_id or brief.bgm_asset_id
     timeline, shots = build_audio_first_timeline(
         beats=beats,
         registry=updated_reg,
@@ -179,6 +271,7 @@ def compile_zero_to_storyboard(
         fps=fps,
         backend_profile=backend_profile,
         tts_provider=tts_provider,
+        bgm_asset_id=resolved_bgm,
     )
 
     return Storyboard(

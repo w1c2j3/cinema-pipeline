@@ -177,72 +177,88 @@ def write_chronolith_winter_bgm_wav(
     return compute_sha256_bytes(wav_path.read_bytes())
 
 
-def bootstrap_global_assets(assets_root: Path | str) -> AssetRegistry:
-    """Populate `assets/` with starter anime characters, scenes, cel style, LUT, and BGM."""
+def bootstrap_global_assets(assets_root: Path | str, overwrite: bool = False) -> AssetRegistry:
+    """Populate `assets/` with starter anime characters, scenes, cel style, LUT, and BGM.
+
+    When `overwrite=False` (default), existing starter files and any existing
+    `<assets_root>/registry.json` entries (including user-registered custom assets)
+    are preserved; only missing starter files and missing starter registry entries
+    are added.
+    """
     root = Path(assets_root)
     for sub in ("characters", "scenes", "styles", "audio_bank"):
         (root / sub).mkdir(parents=True, exist_ok=True)
 
     lut_path = root / "styles" / "anime_cel_neutral.cube"
-    lut_sha = write_neutral_anime_cube_lut(lut_path, size=17)
+    if overwrite or not lut_path.exists():
+        lut_sha = write_neutral_anime_cube_lut(lut_path, size=17)
+    else:
+        lut_sha = compute_sha256_bytes(lut_path.read_bytes())
 
     bgm_path = root / "audio_bank" / "bgm_cyber_rain_16s.wav"
-    bgm_sha = write_ambient_bgm_wav(bgm_path, duration_ms=16000)
+    if overwrite or not bgm_path.exists():
+        bgm_sha = write_ambient_bgm_wav(bgm_path, duration_ms=16000)
+    else:
+        bgm_sha = compute_sha256_bytes(bgm_path.read_bytes())
 
-    # Create lightweight character & scene sheet JSON references
+    # Create lightweight character & scene sheet JSON references without clobbering existing files
     akira_ref = root / "characters" / "char_akira_sheet.json"
-    akira_ref.write_text(
-        json.dumps(
-            {
-                "character_id": "char_akira",
-                "hair": "silver-white spiky bob",
-                "eyes": "amber",
-                "outfit": "dark navy techwear trench coat with crimson inner lining",
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    if overwrite or not akira_ref.exists():
+        akira_ref.write_text(
+            json.dumps(
+                {
+                    "character_id": "char_akira",
+                    "hair": "silver-white spiky bob",
+                    "eyes": "amber",
+                    "outfit": "dark navy techwear trench coat with crimson inner lining",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
     ren_ref = root / "characters" / "char_ren_sheet.json"
-    ren_ref.write_text(
-        json.dumps(
-            {
-                "character_id": "char_ren",
-                "hair": "jet black undercut",
-                "eyes": "ice cyan",
-                "outfit": "charcoal tactical jacket with glowing cyan collar",
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    if overwrite or not ren_ref.exists():
+        ren_ref.write_text(
+            json.dumps(
+                {
+                    "character_id": "char_ren",
+                    "hair": "jet black undercut",
+                    "eyes": "ice cyan",
+                    "outfit": "charcoal tactical jacket with glowing cyan collar",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
 
     rooftop_ref = root / "scenes" / "scene_neon_rooftop.json"
-    rooftop_ref.write_text(
-        json.dumps(
-            {
-                "scene_id": "scene_neon_rooftop",
-                "description": "Rain-slicked Tokyo cyberpunk rooftop overlooking neon towers",
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    if overwrite or not rooftop_ref.exists():
+        rooftop_ref.write_text(
+            json.dumps(
+                {
+                    "scene_id": "scene_neon_rooftop",
+                    "description": "Rain-slicked Tokyo cyberpunk rooftop overlooking neon towers",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
     alley_ref = root / "scenes" / "scene_shrine_alley.json"
-    alley_ref.write_text(
-        json.dumps(
-            {
-                "scene_id": "scene_shrine_alley",
-                "description": "Foggy lantern-lit stone alley beside an urban torii gate",
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    if overwrite or not alley_ref.exists():
+        alley_ref.write_text(
+            json.dumps(
+                {
+                    "scene_id": "scene_shrine_alley",
+                    "description": "Foggy lantern-lit stone alley beside an urban torii gate",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
 
     characters = {
         "char_akira": CharacterAsset(
@@ -318,6 +334,30 @@ def bootstrap_global_assets(assets_root: Path | str) -> AssetRegistry:
             sha256=bgm_sha,
         )
     }
+
+    reg_path = root / "registry.json"
+    if not overwrite and reg_path.exists():
+        existing = AssetRegistry.load_from_dir(root)
+        changed = False
+        for k, v in characters.items():
+            if k not in existing.characters:
+                existing.characters[k] = v
+                changed = True
+        for k, v in scenes.items():
+            if k not in existing.scenes:
+                existing.scenes[k] = v
+                changed = True
+        for k, v in styles.items():
+            if k not in existing.styles:
+                existing.styles[k] = v
+                changed = True
+        for k, v in audio.items():
+            if k not in existing.audio:
+                existing.audio[k] = v
+                changed = True
+        if changed:
+            existing.save_to_dir(root)
+        return existing
 
     registry = AssetRegistry(
         characters=characters,
