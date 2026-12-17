@@ -21,7 +21,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from qc_and_post.media_probe import probe_video_file
+from qc_and_post.media_probe import probe_media_file
 
 _DEFAULT_ANIME_PROMPT = "high quality 2D anime animation, smooth motion, clean lineart, cinematic lighting"
 _DEFAULT_NEG = (
@@ -83,8 +83,8 @@ def build_manifest(
                 continue
             seen_paths.add(resolved)
 
-            probe = probe_video_file(mp4, min_frames=min_frames, min_bytes=4096)
-            if not probe.valid:
+            probe = probe_media_file(mp4)
+            if not probe.is_valid or (probe.frame_count or 0) < min_frames or probe.file_size < 4096:
                 skipped_invalid += 1
                 continue
 
@@ -112,10 +112,10 @@ def build_manifest(
                     "video": resolved,
                     "video_prompt": caption,
                     "video_negative_prompt": _DEFAULT_NEG,
-                    "fps": int(round(probe.fps)) if probe.fps > 0 else 24,
-                    "width": probe.width,
-                    "height": probe.height,
-                    "frame_count": probe.frame_count,
+                    "fps": int(round(probe.fps)) if (probe.fps and probe.fps > 0) else 24,
+                    "width": probe.width or 0,
+                    "height": probe.height or 0,
+                    "frame_count": probe.frame_count or 0,
                     "qc_passed": True,
                     "qc_score": 1.0,
                 }
