@@ -277,12 +277,28 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     target_frames = snap_4k_plus_1_frames(args.max_frames, min_frames=17, max_frames=args.max_frames)
 
-    enc_bundle = load_wan22_encoders_only(
-        str(Path(args.model_id).expanduser()),
-        device=device,
-        dtype=dtype,
-        init_from_config=args.init_from_config,
-    )
+    enc_bundle = None
+    if world_size > 1 and dist.is_initialized():
+        import gc
+
+        for load_r in range(world_size):
+            if rank == load_r:
+                enc_bundle = load_wan22_encoders_only(
+                    str(Path(args.model_id).expanduser()),
+                    device=device,
+                    dtype=dtype,
+                    init_from_config=args.init_from_config,
+                )
+                gc.collect()
+            dist.barrier()
+    else:
+        enc_bundle = load_wan22_encoders_only(
+            str(Path(args.model_id).expanduser()),
+            device=device,
+            dtype=dtype,
+            init_from_config=args.init_from_config,
+        )
+    assert enc_bundle is not None
     vae = enc_bundle["vae"]
     text_encoder = enc_bundle["text_encoder"]
     tokenizer = enc_bundle["tokenizer"]
