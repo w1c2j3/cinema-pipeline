@@ -734,7 +734,7 @@ def main() -> None:
         master_param_groups = [{"params": [dummy_p], "lr": float(args.lr), "weight_decay": 0.0}]
         base_lrs = [float(args.lr)]
     torch.set_num_threads(max(4, (os.cpu_count() or 16) // max(1, world_size * 2)))
-    opt = torch.optim.AdamW(master_param_groups, lr=args.lr, foreach=True)
+    opt = torch.optim.AdamW(master_param_groups, lr=args.lr, foreach=(zero1_dev == "cpu"))
 
     sigma_min, sigma_max = resolve_expert_timestep_bounds(
         target_expert=args.target_expert,
@@ -1205,6 +1205,8 @@ def main() -> None:
             if world_size > 1 and dist.is_initialized():
                 for idx_p, p in enumerate(trainable_params):
                     dist.broadcast(p.data, src=param_owners[idx_p])
+        if zero1_dev != "cpu" and step == 0:
+            torch.cuda.empty_cache()
         losses.append(step_loss_val)
         if rank == 0 and args.log_every > 0 and ((step + 1) % args.log_every == 0 or step == 0 or (step + 1) == args.steps):
             elapsed_now = time.perf_counter() - t0
