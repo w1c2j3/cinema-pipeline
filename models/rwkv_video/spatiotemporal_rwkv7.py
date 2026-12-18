@@ -519,18 +519,33 @@ def _get_rwkv7_module_classes() -> Tuple[Any, Any]:
                     offload_cpu=self.config.offload_state_to_cpu,
                 )
 
-            if prev_shift is not None:
-                x_cat = torch.cat([prev_shift, x_5d], dim=2)
-                delta = F.conv3d(
-                    x_cat,
-                    self.token_shift_3d.weight,
+            w_3d = self.token_shift_3d.weight
+            # Decompose depthwise Conv3d(kernel=(2,3,3), groups=C) into two 2D depthwise convs:
+            # 100% mathematically identical & checkpoint-compatible, while avoiding ROCm MIOpen
+            # Conv3d workspace explosion (6-18 GiB on 720p).
+            w_prev = w_3d[:, :, 0]
+            w_curr = w_3d[:, :, 1]
+
+            def _dw2d_t(z_bcthw: torch.Tensor, w_c133: torch.Tensor) -> torch.Tensor:
+                b_d, c_d, t_d, h_d, w_d = z_bcthw.shape
+                y_2d = F.conv2d(
+                    z_bcthw.permute(0, 2, 1, 3, 4).reshape(b_d * t_d, c_d, h_d, w_d),
+                    w_c133,
                     bias=None,
                     stride=1,
-                    padding=(0, 1, 1),
-                    groups=self.hidden_size,
+                    padding=1,
+                    groups=c_d,
                 )
+                return y_2d.reshape(b_d, t_d, c_d, h_d, w_d).permute(0, 2, 1, 3, 4)
+
+            if prev_shift is not None:
+                x_prev = torch.cat([prev_shift, x_5d[:, :, :-1, :, :]], dim=2)
+                delta = _dw2d_t(x_prev, w_prev) + _dw2d_t(x_5d, w_curr)
             else:
-                delta = self.token_shift_3d(x_5d)[:, :, :t_len, :, :]
+                delta = _dw2d_t(x_5d, w_curr)
+                if t_len > 1:
+                    delta_prev = _dw2d_t(x_5d[:, :, :-1, :, :], w_prev)
+                    delta = torch.cat([delta[:, :, :1, :, :], delta[:, :, 1:, :, :] + delta_prev], dim=2)
 
             return x + delta.permute(0, 2, 3, 4, 1).reshape(bsz, t_len * h_len * w_len, self.hidden_size)
 

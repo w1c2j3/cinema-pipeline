@@ -1181,7 +1181,19 @@ def main() -> None:
             global_sq_norm = float(sq_t.item())
         else:
             global_sq_norm = local_sq_norm
-        total_norm = math.sqrt(max(0.0, global_sq_norm))
+        total_norm = math.sqrt(global_sq_norm) if (math.isfinite(global_sq_norm) and global_sq_norm >= 0.0) else float("nan")
+        step_finite = math.isfinite(step_loss_val) and math.isfinite(total_norm)
+        step_finite_all = sync_all_ranks_bool(step_finite, world_size=world_size, device=device, dist_mod=dist)
+        if not step_finite_all:
+            if rank == 0:
+                print(
+                    f"[WARN] Non-finite step {step + 1}/{args.steps} (loss={step_loss_val}, grad_norm={total_norm}); skipping optimizer update",
+                    flush=True,
+                )
+            for m_p in master_map.values():
+                m_p.grad = None
+            opt.zero_grad(set_to_none=True)
+            continue
         if total_norm > 1.0 and cpu_grads:
             torch._foreach_mul_(cpu_grads, 1.0 / (total_norm + 1e-6))
 
