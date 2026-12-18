@@ -164,6 +164,8 @@ def resolve_zero1_master_device(
     sharding across >=4 GPUs uses only ~10GB per GCD in HBM2e.
     """
     mode = (zero1_device or "auto").strip().lower()
+    if mode == "hybrid":
+        return "hybrid"
     if mode == "gpu":
         return gpu_device
     if mode == "cpu":
@@ -445,8 +447,8 @@ def main() -> None:
     parser.add_argument(
         "--zero1-device",
         default="auto",
-        choices=["auto", "cpu", "gpu"],
-        help="Where to store ZeRO-1 FP32 master weights & AdamW states (auto picks gpu on >=4 GPUs with <128GB RAM)",
+        choices=["auto", "cpu", "gpu", "hybrid"],
+        help="Where to store ZeRO-1 FP32 master weights & AdamW states (hybrid splits 50% GPU / 50% CPU)",
     )
     parser.add_argument("--log-every", type=int, default=5, help="Print training progress every N steps on rank 0")
     parser.add_argument("--init-from-config", action="store_true")
@@ -716,21 +718,39 @@ def main() -> None:
     master_map: Dict[int, Any] = {}
     master_param_groups: List[Dict[str, Any]] = []
     base_lrs: List[float] = []
+    owned_total_numel = sum(
+        int(p.numel()) for idx_p, p in enumerate(trainable_params) if param_owners[idx_p] == rank
+    )
+    gpu_numel_budget = owned_total_numel // 2
+    gpu_numel_used = 0
     for g in param_groups:
-        owned_masters: List[Any] = []
+        owned_gpu: List[Any] = []
+        owned_cpu: List[Any] = []
         for p in g["params"]:
             idx_p = param_to_idx[id(p)]
             if param_owners[idx_p] == rank:
-                m_p = torch.nn.Parameter(p.detach().to(device=zero1_dev, dtype=torch.float32))
+                if zero1_dev == "hybrid":
+                    use_gpu = gpu_numel_used < gpu_numel_budget
+                    p_dev: Any = device if use_gpu else "cpu"
+                    if use_gpu:
+                        gpu_numel_used += int(p.numel())
+                else:
+                    p_dev = zero1_dev
+                m_p = torch.nn.Parameter(p.detach().to(device=p_dev, dtype=torch.float32))
                 master_map[idx_p] = m_p
-                owned_masters.append(m_p)
-        if owned_masters:
-            master_param_groups.append(
-                {"params": owned_masters, "lr": float(g["lr"]), "weight_decay": float(g["weight_decay"])}
-            )
-            base_lrs.append(float(g["lr"]))
+                if p_dev == "cpu":
+                    owned_cpu.append(m_p)
+                else:
+                    owned_gpu.append(m_p)
+        for bucket in (owned_gpu, owned_cpu):
+            if bucket:
+                master_param_groups.append(
+                    {"params": bucket, "lr": float(g["lr"]), "weight_decay": float(g["weight_decay"])}
+                )
+                base_lrs.append(float(g["lr"]))
     if not master_param_groups:
-        dummy_p = torch.nn.Parameter(torch.zeros(1, device=zero1_dev, dtype=torch.float32))
+        fallback_dev = "cpu" if zero1_dev in ("cpu", "hybrid") else zero1_dev
+        dummy_p = torch.nn.Parameter(torch.zeros(1, device=fallback_dev, dtype=torch.float32))
         master_param_groups = [{"params": [dummy_p], "lr": float(args.lr), "weight_decay": 0.0}]
         base_lrs = [float(args.lr)]
     torch.set_num_threads(max(4, (os.cpu_count() or 16) // max(1, world_size * 2)))
@@ -1195,7 +1215,9 @@ def main() -> None:
             opt.zero_grad(set_to_none=True)
             continue
         if total_norm > 1.0 and cpu_grads:
-            torch._foreach_mul_(cpu_grads, 1.0 / (total_norm + 1e-6))
+            clip_scale = 1.0 / (total_norm + 1e-6)
+            for cg in cpu_grads:
+                cg.mul_(clip_scale)
 
         opt.step()
         with torch.no_grad():
