@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import gc
 import inspect
 import json
 import math
