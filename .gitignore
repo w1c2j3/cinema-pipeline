@@ -30,3 +30,10 @@ engine/build-*/
 Thumbs.db
 *.swp
 *.log
+
+# Heavy generated media & local scratch evaluation dumps
+*.mp4
+*.mkv
+*.mov
+projects/tokyo_neon_walk_30s_v3/
+projects/chronolith/ep01/compare_v1_v2/
